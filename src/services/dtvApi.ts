@@ -1,0 +1,427 @@
+import { BRANDING } from "../config/branding";
+import type {
+  AppReleaseInfo,
+  AppSettings,
+  AppsScanReport,
+  AppsUpgradeResult,
+  CleanupAnalysisReport,
+  CleanupExecutionReport,
+  DependenciesReport,
+  DependencyStatus,
+  DiskSmartInfo,
+  EicarTestResult,
+  ExportReportResult,
+  FreshclamProgressEvent,
+  HistoryEntry,
+  OneClickCheckResult,
+  OneClickProgressEvent,
+  QuarantineItem,
+  ScanMode,
+  ScanProgressEvent,
+  SecurityOverview,
+  SmartReport,
+  SystemMetrics,
+  UsbDetectedEvent,
+} from "../types";
+
+export const WHATSAPP_DISK_ALERT_URL =
+  "https://wa.me/34657914376?text=Hola%20DTV%20Urquiza,%20DTV%20Care%20me%20marca%20un%20aviso%20en%20el%20disco%20duro%20y%20me%20gustar%C3%ADa%20revisarlo";
+
+export type UnlistenFn = () => void;
+
+/** Detecta si la interfaz se está ejecutando dentro del contenedor nativo de Tauri v2. */
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function tauriInvoke<T>(
+  command: string,
+  args?: Record<string, unknown>
+): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(command, args);
+}
+
+/**
+ * Abre una URL externa usando el plugin opener en Tauri v2
+ * o una nueva pestaña segura cuando se ejecuta en navegador web.
+ */
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(url);
+      return;
+    } catch {
+      // Si el opener no responde en entorno de desarrollo, abrimos con window.open
+    }
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+/** Carga las preferencias persistentes desde `settings.json`. */
+export async function getSettings(): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("get_settings");
+}
+
+/** Guarda las preferencias en `settings.json` y sincroniza el monitor USB. */
+export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("save_settings", { settings });
+}
+
+/** Activa o desactiva el Escudo USB en segundo plano. */
+export async function setUsbShield(enabled: boolean): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("set_usb_shield", { enabled });
+}
+
+/** Obtiene el historial persistido en `history.json`. */
+export async function getHistory(): Promise<HistoryEntry[]> {
+  return tauriInvoke<HistoryEntry[]>("get_history");
+}
+
+/** Añade una entrada nueva al historial en `history.json`. */
+export async function addHistoryEntry(input: {
+  entryType: HistoryEntry["type"];
+  title: string;
+  summary: string;
+  result: HistoryEntry["result"];
+  durationLabel: string;
+}): Promise<HistoryEntry[]> {
+  return tauriInvoke<HistoryEntry[]>("add_history_entry", input);
+}
+
+/** Detecta `clamscan`, `freshclam`, `smartctl` y el estado real de las firmas locales. */
+export async function checkDependencies(): Promise<DependenciesReport> {
+  return tauriInvoke<DependenciesReport>("check_dependencies");
+}
+
+/** Ejecuta `freshclam` en el backend emitiendo eventos de progreso en tiempo real. */
+export async function updateClamavSignatures(): Promise<DependenciesReport> {
+  return tauriInvoke<DependenciesReport>("update_clamav_signatures");
+}
+
+/** Inicia un análisis antivirus (`quick`, `full` o `custom`) con streaming por eventos. */
+export async function startScan(
+  mode: ScanMode,
+  customPaths: string[] = []
+): Promise<void> {
+  return tauriInvoke<void>("start_scan", { mode, customPaths });
+}
+
+/** Cancela en tiempo real el proceso `clamscan` activo mediante `child.kill()`. */
+export async function cancelScan(): Promise<boolean> {
+  return tauriInvoke<boolean>("cancel_scan");
+}
+
+/** Crea el archivo temporal estándar EICAR. */
+export async function createEicarTestFile(): Promise<string> {
+  return tauriInvoke<string>("create_eicar_test_file");
+}
+
+/** Elimina el archivo temporal estándar EICAR si existe. */
+export async function deleteEicarTestFile(): Promise<boolean> {
+  return tauriInvoke<boolean>("delete_eicar_test_file");
+}
+
+/** Ejecuta la prueba segura EICAR con `clamscan` y envía la detección a Cuarentena. */
+export async function runEicarVerification(): Promise<EicarTestResult> {
+  return tauriInvoke<EicarTestResult>("run_eicar_verification");
+}
+
+/** Lista los elementos aislados en cuarentena (`.dtvq`). */
+export async function listQuarantine(): Promise<QuarantineItem[]> {
+  return tauriInvoke<QuarantineItem[]>("list_quarantine");
+}
+
+/** Aísla manualmente un archivo en cuarentena `.dtvq`. */
+export async function quarantineFile(
+  sourcePath: string,
+  threatName: string
+): Promise<QuarantineItem> {
+  return tauriInvoke<QuarantineItem>("quarantine_file", {
+    sourcePath,
+    threatName,
+  });
+}
+
+/** Restaura un archivo desde cuarentena `.dtvq` verificando SHA-256. */
+export async function restoreQuarantineItem(
+  id: string
+): Promise<QuarantineItem> {
+  return tauriInvoke<QuarantineItem>("restore_quarantine_item", { id });
+}
+
+/** Elimina definitivamente un archivo de cuarentena `.dtvq`. */
+export async function deleteQuarantineItem(id: string): Promise<QuarantineItem> {
+  return tauriInvoke<QuarantineItem>("delete_quarantine_item", { id });
+}
+
+/** Obtiene métricas en vivo de CPU, RAM y espacio por unidad mediante `sysinfo`. */
+export async function getSystemMetrics(): Promise<SystemMetrics> {
+  return tauriInvoke<SystemMetrics>("get_system_metrics");
+}
+
+/** Obtiene diagnóstico S.M.A.R.T. con `smartctl` o datos básicos si faltan permisos. */
+export async function getSmartHealth(): Promise<SmartReport> {
+  return tauriInvoke<SmartReport>("get_smart_health");
+}
+
+/** Solicita relanzar DTV Care con privilegios elevados (UAC o pkexec). */
+export async function relaunchElevated(): Promise<void> {
+  return tauriInvoke<void>("relaunch_elevated");
+}
+
+/** Analiza espacio recuperable de forma segura (paso 1 sin borrar nada). */
+export async function analyzeCleanup(): Promise<CleanupAnalysisReport> {
+  return tauriInvoke<CleanupAnalysisReport>("analyze_cleanup");
+}
+
+/** Limpia de forma segura las categorías elegidas omitiendo symlinks y bloqueados (paso 2). */
+export async function executeCleanup(
+  categoryIds: string[]
+): Promise<CleanupExecutionReport> {
+  return tauriInvoke<CleanupExecutionReport>("execute_cleanup", { categoryIds });
+}
+
+/** Lista programas pendientes de actualizar (`winget`, `apt`, `dnf` o `flatpak`). */
+export async function listUpgradableApps(): Promise<AppsScanReport> {
+  return tauriInvoke<AppsScanReport>("list_upgradable_apps");
+}
+
+/** Actualiza los programas seleccionados o todos según plataforma. */
+export async function upgradeApps(
+  appIds: string[],
+  upgradeAll: boolean
+): Promise<AppsUpgradeResult> {
+  return tauriInvoke<AppsUpgradeResult>("upgrade_apps", { appIds, upgradeAll });
+}
+
+/** Ejecuta la Revisión Completa en 1 Clic (análisis rápido + S.M.A.R.T. + temporales). */
+export async function runOneClickCheck(): Promise<OneClickCheckResult> {
+  return tauriInvoke<OneClickCheckResult>("run_one_click_check");
+}
+
+/** Genera y guarda el informe técnico `.txt` mediante el diálogo nativo de Tauri. */
+export async function exportTechnicianReport(): Promise<ExportReportResult> {
+  return tauriInvoke<ExportReportResult>("export_technician_report");
+}
+
+/** Consulta GitHub Releases (`DTV-Urquiza/dtv-care`) para detectar versiones nuevas. */
+export async function checkAppRelease(): Promise<AppReleaseInfo> {
+  return tauriInvoke<AppReleaseInfo>("check_app_release");
+}
+
+/** Suscripción a eventos en vivo del análisis antivirus (`scan-progress`). */
+export async function onScanProgress(
+  handler: (event: ScanProgressEvent) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ScanProgressEvent>("scan-progress", (e) => handler(e.payload));
+}
+
+/** Suscripción a eventos de actualización de firmas (`freshclam-progress`). */
+export async function onFreshclamProgress(
+  handler: (event: FreshclamProgressEvent) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<FreshclamProgressEvent>("freshclam-progress", (e) =>
+    handler(e.payload)
+  );
+}
+
+/** Suscripción a eventos de nuevas unidades extraíbles (`usb-detected`). */
+export async function onUsbDetected(
+  handler: (event: UsbDetectedEvent) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<UsbDetectedEvent>("usb-detected", (e) => handler(e.payload));
+}
+
+/** Suscripción al progreso unificado de Revisión Completa en 1 Clic. */
+export async function onOneClickProgress(
+  handler: (event: OneClickProgressEvent) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<OneClickProgressEvent>("one-click-progress", (e) =>
+    handler(e.payload)
+  );
+}
+
+/** Suscripción al menú "Revisión Rápida" del System Tray. */
+export async function onTrayQuickCheck(handler: () => void): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("tray-quick-check", () => handler());
+}
+
+/** Abre el diálogo nativo de Tauri v2 para seleccionar archivos o carpetas reales. */
+export async function pickNativePaths(directory: boolean): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: true,
+    directory,
+    title: directory
+      ? "Seleccionar carpetas para analizar"
+      : "Seleccionar archivos para analizar",
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export type NativeDragDropPayload =
+  | { type: "enter"; paths: string[] }
+  | { type: "over" }
+  | { type: "drop"; paths: string[] }
+  | { type: "leave" };
+
+/** Escucha eventos nativos de arrastrar y soltar archivos/carpetas sobre la ventana Tauri. */
+export async function onNativeDragDrop(
+  handler: (payload: NativeDragDropPayload) => void
+): Promise<UnlistenFn> {
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const p = event.payload;
+    if (p.type === "enter") {
+      handler({ type: "enter", paths: p.paths });
+    } else if (p.type === "drop") {
+      handler({ type: "drop", paths: p.paths });
+    } else if (p.type === "over") {
+      handler({ type: "over" });
+    } else {
+      handler({ type: "leave" });
+    }
+  });
+}
+
+/** Construye un enlace directo a WhatsApp de DTV Urquiza con un texto pre-rellenado. */
+export function buildWhatsAppUrl(message: string): string {
+  return `${BRANDING.whatsapp}?text=${encodeURIComponent(message)}`;
+}
+
+/** Devuelve fecha y hora local formateada al estilo español (dd/mm/aaaa, HH:mm). */
+export function formatCurrentTimestamp(): string {
+  const now = new Date();
+  const datePart = now.toLocaleDateString("es-ES", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+  const timePart = now.toLocaleTimeString("es-ES", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return `${datePart}, ${timePart}`;
+}
+
+export interface TechnicianReportInput {
+  security: SecurityOverview;
+  metrics: SystemMetrics;
+  dependencies: DependencyStatus[];
+  disks: DiskSmartInfo[];
+  quarantine: QuarantineItem[];
+  history: HistoryEntry[];
+  usbShield: boolean;
+}
+
+/** Genera el contenido del informe técnico .txt para enviar al taller de DTV Urquiza. */
+export function generateTechnicianReport(input: TechnicianReportInput): string {
+  const now = formatCurrentTimestamp();
+  const sep = "=".repeat(64);
+  const sub = "-".repeat(64);
+
+  const depsLines = input.dependencies
+    .map(
+      (d) =>
+        `  - ${d.name} (${d.version}): ${d.installed ? "INSTALADO" : "NO DETECTADO"} | ${d.detail}`
+    )
+    .join("\n");
+
+  const disksLines = input.disks
+    .map(
+      (disk) =>
+        `  - ${disk.model} [${disk.interfaceType} · ${disk.devicePath}]\n` +
+        `    Salud: ${disk.healthPercent}% (${disk.status.toUpperCase()}) | Temp: ${disk.temperatureC} °C | ` +
+        `Horas: ${disk.powerOnHours} h | Sectores reasignados: ${disk.reallocatedSectors}\n` +
+        `    Resumen: ${disk.friendlySummary}`
+    )
+    .join("\n");
+
+  const quarantineLines =
+    input.quarantine.length === 0
+      ? "  (Sin archivos en cuarentena)"
+      : input.quarantine
+          .map(
+            (q) =>
+              `  - ${q.fileName} -> ${q.quarantineFile}\n` +
+              `    Amenaza: ${q.threatName} | Fecha: ${q.quarantinedAt}\n` +
+              `    Origen: ${q.originalPath}\n` +
+              `    SHA-256: ${q.sha256}`
+          )
+          .join("\n");
+
+  const historyLines = input.history
+    .slice(0, 8)
+    .map((h) => `  - [${h.date}] ${h.title}: ${h.summary} (${h.durationLabel})`)
+    .join("\n");
+
+  return [
+    sep,
+    `INFORME TÉCNICO PARA SAT — ${BRANDING.appName.toUpperCase()} v${BRANDING.version}`,
+    sep,
+    `Empresa SAT   : ${BRANDING.company}`,
+    `Especialidad  : ${BRANDING.specialty}`,
+    `Dirección     : ${BRANDING.address}`,
+    `Web / Contacto: ${BRANDING.website} | ${BRANDING.whatsapp}`,
+    `Fecha informe : ${now}`,
+    "",
+    "1. RESUMEN DEL EQUIPO Y SEGURIDAD",
+    sub,
+    `  Estado seguridad : ${input.security.headline} (${input.security.level.toUpperCase()})`,
+    `  Firmas antivirus : ${input.security.signaturesVersion} (${input.security.signaturesUpdatedAt})`,
+    `  Último análisis  : ${input.security.lastScanAt}`,
+    `  Escudo USB       : ${input.usbShield ? "Activado" : "Desactivado"}`,
+    `  CPU / RAM / Disco: ${input.metrics.cpuPercent}% CPU | ${input.metrics.ramUsedGb}/${input.metrics.ramTotalGb} GB RAM | ${input.metrics.diskUsedGb}/${input.metrics.diskTotalGb} GB Disco`,
+    `  Salud S.M.A.R.T. : ${input.metrics.smartSummaryText}`,
+    "",
+    "2. DEPENDENCIAS DEL SISTEMA",
+    sub,
+    depsLines,
+    "",
+    "3. DIAGNÓSTICO S.M.A.R.T. POR DISCO",
+    sub,
+    disksLines,
+    "",
+    `4. CUARENTENA (.dtvq) — ${input.quarantine.length} elemento(s)`,
+    sub,
+    quarantineLines,
+    "",
+    "5. ÚLTIMOS EVENTOS REGISTRADOS",
+    sub,
+    historyLines,
+    "",
+    sep,
+    `Generado automáticamente por ${BRANDING.appName} (${BRANDING.identifier})`,
+    sep,
+  ].join("\n");
+}
+
+/** Dispara la descarga local del archivo .txt con el informe técnico y devuelve su nombre. */
+export function downloadTechnicianReport(content: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const fileName = `dtv-care-informe-tecnico-${now.getFullYear()}${pad(
+    now.getMonth() + 1
+  )}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.txt`;
+
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+
+  return fileName;
+}

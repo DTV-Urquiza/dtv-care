@@ -1,0 +1,20 @@
+# Dependencias y compilados frontend
+node_modules
+dist
+dist-ssr
+
+# Artefactos de compilación Rust / Tauri
+src-tauri/target
+src-tauri/gen/schemas
+
+# Binarios portátiles descargados en tiempo de compilación / empaquetado
+src-tauri/resources/bin/*
+!src-tauri/resources/bin/.gitkeep
+
+# Borrador local de documentación para GitHub Wiki
+wiki-draft/
+
+# Archivos locales y sistema
+*.local
+.DS_Store
+Thumbs.db

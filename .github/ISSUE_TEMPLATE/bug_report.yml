@@ -1,0 +1,70 @@
+name: Reporte de error (Bug)
+description: Informa sobre un fallo, bloqueo o comportamiento inesperado en DTV Care.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por ayudar a mejorar **DTV Care** (DTV Urquiza S.L.). Por favor, completa los siguientes datos para poder reproducir y solucionar el problema.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Descripción del problema
+      description: Explica de forma clara qué ha ocurrido y qué esperabas que ocurriera.
+      placeholder: Al pulsar en «Analizar espacio» en Doctor PC...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos para reproducir
+      description: Enumera los pasos exactos para reproducir el error.
+      placeholder: |
+        1. Abrir DTV Care en la pestaña '...'
+        2. Pulsar el botón '...'
+        3. Observar el mensaje de error '...'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Sistema operativo
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Ubuntu / Debian (.deb)
+        - Linux (.AppImage)
+        - Compilación local desde código fuente
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Versión de DTV Care
+      description: Puedes consultarla en Ajustes o en el menú de soporte.
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: dependencies
+    attributes:
+      label: Dependencias detectadas en Inicio
+      description: Marca las herramientas que aparecen como instaladas en la tarjeta de dependencias.
+      options:
+        - label: clamscan (ClamAV)
+        - label: freshclam (Actualizador de firmas)
+        - label: smartctl (Lectura S.M.A.R.T.)
+        - label: Firmas de virus descargadas (.cvd/.cld)
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Registro técnico o extracto del Informe para el Técnico (.txt)
+      description: Pega aquí las líneas del acordeón técnico o la sección relevante del informe (revisa no incluir datos personales sensibles).
+      render: text

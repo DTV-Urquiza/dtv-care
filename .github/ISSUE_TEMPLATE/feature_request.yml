@@ -1,0 +1,48 @@
+name: Solicitud de mejora o nueva función
+description: Propón una mejora, compatibilidad con nuevo hardware o una función para DTV Care.
+title: "[Mejora]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ¿Tienes una idea para hacer **DTV Care** aún más útil y sencillo? Cuéntanosla aquí.
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Módulo afectado
+      options:
+        - Inicio / Revisión en 1 Clic
+        - Antivirus / Escudo USB
+        - Cuarentena (.dtvq)
+        - Doctor PC (S.M.A.R.T.)
+        - Doctor PC (Limpieza Segura)
+        - Doctor PC (Actualizador de programas)
+        - Historial / Ajustes / Soporte SAT
+        - Empaquetado / Documentación
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: ¿Qué problema o necesidad resuelve?
+      description: Describe el escenario real en el que echas en falta esta mejora.
+      placeholder: Cuando conecto un disco externo por USB-C con puente JMicron...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Solución propuesta
+      description: Explica cómo te gustaría que funcionara en la interfaz o en el motor interno.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Información adicional
+      description: Capturas, referencias técnicas o ejemplos de uso en Windows o Linux.
