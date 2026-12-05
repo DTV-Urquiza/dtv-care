@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DTV-Urquiza/dtv-care/releases"><img src="https://img.shields.io/badge/versión-v1.0.0-10b981?style=for-the-badge" alt="Versión v1.0.0" /></a>
+  <a href="https://github.com/DTV-Urquiza/dtv-care/releases"><img src="https://img.shields.io/badge/versión-v1.0.1-10b981?style=for-the-badge" alt="Versión v1.0.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licencia-GNU%20GPLv3-0f172a?style=for-the-badge&logo=gnu&logoColor=white" alt="Licencia GNU GPLv3" /></a>
   <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-24c8db?style=for-the-badge&logo=tauri&logoColor=white" alt="Tauri v2" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-ea580c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" /></a>
@@ -67,15 +67,9 @@
 
 Descarga el instalador correspondiente a tu sistema operativo desde la página de [Releases en GitHub](https://github.com/DTV-Urquiza/dtv-care/releases):
 
-- **Windows 10 / 11 (x64):** descarga el instalador `.msi` o `.exe` (NSIS). Incluye integrados los binarios portátiles oficiales de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`**. Tras instalar, abre **Antivirus → Actualizar firmas** para descargar la base inicial de virus.
-- **Linux (Debian / Ubuntu / Fedora / universal):** descarga el paquete `.deb` o el binario portátil `.AppImage`. Para habilitar el motor antivirus y la lectura S.M.A.R.T., instala las herramientas del sistema:
-  ```bash
-  # Debian / Ubuntu / Linux Mint
-  sudo apt update && sudo apt install -y clamav smartmontools
-
-  # Fedora / RHEL
-  sudo dnf install -y clamav clamav-update smartmontools
-  ```
+- **Windows 10 / 11 (x64):** descarga el instalador `.exe` (NSIS) o `.msi`. Incluye integrados de serie los binarios portátiles oficiales de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`**, sin instalar nada adicional. Al abrir la app por primera vez, descargará automáticamente la base inicial de firmas de virus.
+- **Linux (Ubuntu / Debian / Mint — paquete `.deb`):** haz doble clic en el archivo `.deb` e instálalo desde tu tienda o gestor gráfico de software; declarará automáticamente `clamav` y `smartmontools` como dependencias del sistema sin abrir la terminal.
+- **Linux (universal — `.AppImage`):** dale permisos de ejecución y ábrelo; si faltan `clamav` o `smartmontools`, pulsa **"Instalar componentes automáticamente"** en **Inicio** (pedirá tu contraseña en ventana gráfica con `pkexec`, sin terminal).
 
 ### Compilación desde el código fuente
 

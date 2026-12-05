@@ -3,6 +3,22 @@
 Todos los cambios relevantes de **DTV Care** se documentan en este archivo.
 El formato sigue la especificación [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto utiliza [Versionado Semántico (SemVer)](https://semver.org/lang/es/).
 
+## [1.0.1] - 2026-12-06
+
+### Añadido
+- **Instalación automática "cero terminal" en Linux (`.deb` / `.rpm` y `.AppImage`):**
+  - Declaradas las dependencias `clamav` y `smartmontools` en `bundle.linux.deb.depends` y `bundle.linux.rpm.depends` dentro de `src-tauri/tauri.conf.json` para que el instalador gráfico instale todo automáticamente al hacer doble clic.
+  - Nuevo comando Rust `install_missing_dependencies` que detecta `apt-get`, `dnf` o `pacman` e instala `clamav` y `smartmontools` de forma gráfica mediante `pkexec` (sin abrir terminal), recomprobando el estado al finalizar.
+  - Botón **"Instalar componentes automáticamente"** integrado en la tarjeta de dependencias de **Inicio** para usuarios de `.AppImage` en Linux.
+- **Preparación automática en la primera apertura (Windows y Linux):**
+  - Al iniciar DTV Care por primera vez, si `clamscan` y `freshclam` están disponibles pero aún no hay base de firmas en `app_data_dir/clamav-db`, se ejecuta `freshclam` automáticamente en segundo plano mostrando el aviso *"Preparando protección inicial por primera vez..."* con barra de progreso en **Inicio** (y botón de reintento si no hay conexión).
+
+### Mejorado
+- **Empaquetado portátil todo-en-uno en Windows y compilación segura en Linux:**
+  - Refuerzo de `scripts/fetch-win-bins.ps1` y `scripts/fetch-win-bins.sh` con copia de certificados `certs/` de ClamAV (si están presentes), respaldo recursivo para `smartctl.exe` y validación obligatoria de DLLs.
+  - Paso de verificación de binarios empaquetables (`clamscan.exe`, `freshclam.exe`, `smartctl.exe` y DLLs) y directorio de recursos seguro para Linux en `.github/workflows/release.yml`.
+  - Establecimiento de directorio de trabajo y `CVD_CERTS_DIR` en Windows al ejecutar `freshclam` y `clamscan`.
+
 ## [1.0.0] - 2026-12-06
 
 ### Añadido

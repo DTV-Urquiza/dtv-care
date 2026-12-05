@@ -142,6 +142,12 @@ if [[ "${DLL_COUNT}" -eq 0 ]]; then
   log_err "No se encontraron archivos DLL de ClamAV para empaquetar."
   exit 1
 fi
+CLAM_CERTS_DIR="$(find "${CLAM_EXTRACT}" -type d -name 'certs' | head -n 1 || true)"
+if [[ -n "${CLAM_CERTS_DIR}" ]]; then
+  rm -rf "${BIN_DIR}/certs"
+  cp -R "${CLAM_CERTS_DIR}" "${BIN_DIR}/certs"
+  log_ok "Certificados CVD de ClamAV copiados en 'certs/'."
+fi
 log_ok "ClamAV copiado: clamscan.exe, freshclam.exe y ${DLL_COUNT} DLL(s)."
 
 SMART_EXE="${TMP_DIR}/smartmontools-setup.exe"
@@ -152,7 +158,11 @@ log_info "Descargando smartmontools: ${SMART_URL}"
 curl -fSL --retry 3 --retry-delay 2 -o "${SMART_EXE}" "${SMART_URL}"
 
 log_info "Extrayendo bin/smartctl.exe con ${SEVEN_ZIP}..."
-"${SEVEN_ZIP}" e "${SMART_EXE}" "bin/smartctl.exe" "-o${SMART_EXTRACT}" -y >/dev/null
+"${SEVEN_ZIP}" e "${SMART_EXE}" "bin/smartctl.exe" "-o${SMART_EXTRACT}" -y >/dev/null || true
+
+if [[ ! -f "${SMART_EXTRACT}/smartctl.exe" ]]; then
+  "${SEVEN_ZIP}" e "${SMART_EXE}" "smartctl.exe" -r "-o${SMART_EXTRACT}" -y >/dev/null || true
+fi
 
 if [[ ! -f "${SMART_EXTRACT}/smartctl.exe" ]]; then
   log_err "No se encontró smartctl.exe tras extraer el instalador de smartmontools."

@@ -28,6 +28,7 @@ import {
   getSettings,
   getSmartHealth,
   getSystemMetrics,
+  installMissingDependencies,
   isTauriRuntime,
   listQuarantine,
   listUpgradableApps,
@@ -246,7 +247,15 @@ export function App() {
     progress: 0,
     message: "",
     error: null,
+    isInitialSetup: false,
   });
+  const [platform, setPlatform] = useState<string>(() =>
+    typeof navigator !== "undefined" &&
+    navigator.userAgent.toLowerCase().includes("linux")
+      ? "linux"
+      : "windows"
+  );
+  const [installingDeps, setInstallingDeps] = useState(false);
 
   const [oneClickState, setOneClickState] = useState<OneClickCheckState>({
     running: false,
@@ -274,6 +283,7 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const updateTimerRef = useRef<number | null>(null);
   const oneClickHandlerRef = useRef<() => void>(() => {});
+  const autoInitialFreshclamTriggeredRef = useRef(false);
 
   const historyRef = useRef(history);
   historyRef.current = history;
@@ -292,11 +302,48 @@ export function App() {
       entries: HistoryEntry[] = historyRef.current,
       qCount: number = quarantineRef.current.length
     ) => {
+      if (report.platform) {
+        setPlatform(report.platform);
+      }
       setDependencies(report.dependencies);
       setSecurity(buildSecurityFromReport(report, entries, qCount));
     },
     []
   );
+
+  const runInitialSignaturesSetup = useCallback(async () => {
+    if (!inTauri) return;
+    setFreshclamState({
+      running: true,
+      progress: 5,
+      message: "Descargando base inicial de firmas de virus (ClamAV)...",
+      error: null,
+      isInitialSetup: true,
+    });
+    try {
+      const report = await updateClamavSignatures();
+      const latestHistory = await getHistory().catch(() => historyRef.current);
+      setHistory(latestHistory);
+      applyDependenciesReport(report, latestHistory);
+      setFreshclamState({
+        running: false,
+        progress: 100,
+        message: `Protección inicial lista (firmas v${report.signaturesVersion}).`,
+        error: null,
+        isInitialSetup: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFreshclamState({
+        running: false,
+        progress: 0,
+        message: msg,
+        error: msg,
+        isInitialSetup: true,
+      });
+      showToast(`No se pudieron descargar las firmas iniciales: ${msg}`);
+    }
+  }, [inTauri, applyDependenciesReport, showToast]);
 
   // Sincronizar tema oscuro/claro en <html> y caché local
   useEffect(() => {
@@ -380,6 +427,22 @@ export function App() {
           loadedHistory,
           loadedQuarantine.length
         );
+
+        const hasClamscan = depsRes.value.dependencies.some(
+          (d) => d.id === "clamscan" && d.installed
+        );
+        const hasFreshclam = depsRes.value.dependencies.some(
+          (d) => d.id === "freshclam" && d.installed
+        );
+        if (
+          hasClamscan &&
+          hasFreshclam &&
+          !depsRes.value.signaturesAvailable &&
+          !autoInitialFreshclamTriggeredRef.current
+        ) {
+          autoInitialFreshclamTriggeredRef.current = true;
+          void runInitialSignaturesSetup();
+        }
       }
 
       if (metricsRes.status === "fulfilled") {
@@ -413,8 +476,6 @@ export function App() {
         })
         .catch(() => {});
     };
-
-    void hydrate();
 
     const metricsInterval = window.setInterval(() => {
       void getSystemMetrics()
@@ -496,12 +557,13 @@ export function App() {
 
       const u2 = await onFreshclamProgress((ev) => {
         if (disposed) return;
-        setFreshclamState({
+        setFreshclamState((prev) => ({
+          ...prev,
           running: ev.stage === "starting" || ev.stage === "downloading",
           progress: ev.progress,
           message: ev.message,
           error: ev.stage === "error" ? ev.message : null,
-        });
+        }));
 
         if (ev.logLine) {
           setScanState((prev) => ({
@@ -573,7 +635,14 @@ export function App() {
       unlisteners.push(u5);
     };
 
-    void registerListeners();
+    const boot = async () => {
+      await registerListeners();
+      if (!disposed) {
+        await hydrate();
+      }
+    };
+
+    void boot();
 
     return () => {
       disposed = true;
@@ -582,7 +651,7 @@ export function App() {
         unlisten();
       }
     };
-  }, [inTauri, applyDependenciesReport, showToast]);
+  }, [inTauri, applyDependenciesReport, runInitialSignaturesSetup, showToast]);
 
   const pushHistory = async (entry: Omit<HistoryEntry, "id" | "date">) => {
     if (inTauri) {
@@ -830,6 +899,59 @@ export function App() {
     showToast("Dependencias verificadas: clamscan, freshclam y smartctl operativos.");
   };
 
+  const handleInstallMissingDependencies = async () => {
+    if (installingDeps) return;
+
+    if (inTauri) {
+      setInstallingDeps(true);
+      try {
+        const res = await installMissingDependencies();
+        const latestHistory = await getHistory().catch(() => historyRef.current);
+        setHistory(latestHistory);
+        applyDependenciesReport(res.report, latestHistory);
+        showToast(res.message);
+
+        const hasClamscan = res.report.dependencies.some(
+          (d) => d.id === "clamscan" && d.installed
+        );
+        const hasFreshclam = res.report.dependencies.some(
+          (d) => d.id === "freshclam" && d.installed
+        );
+        if (
+          hasClamscan &&
+          hasFreshclam &&
+          !res.report.signaturesAvailable &&
+          !autoInitialFreshclamTriggeredRef.current
+        ) {
+          autoInitialFreshclamTriggeredRef.current = true;
+          void runInitialSignaturesSetup();
+        }
+      } catch (err) {
+        showToast(
+          `No se pudieron instalar los componentes: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      } finally {
+        setInstallingDeps(false);
+      }
+      return;
+    }
+
+    setInstallingDeps(true);
+    window.setTimeout(() => {
+      setDependencies((prev) =>
+        prev.map((dep) => ({
+          ...dep,
+          installed: true,
+          version: dep.version === "No disponible" ? "Instalado" : dep.version,
+        }))
+      );
+      setInstallingDeps(false);
+      showToast("Componentes instalados automáticamente.");
+    }, 800);
+  };
+
   const handleStartScan = async (mode: ScanMode, customPaths?: string[]) => {
     const targets =
       customPaths && customPaths.length > 0 ? customPaths : scanState.customPaths;
@@ -998,6 +1120,7 @@ export function App() {
         progress: 5,
         message: "Iniciando freshclam...",
         error: null,
+        isInitialSetup: false,
       });
       try {
         const report = await updateClamavSignatures();
@@ -1009,6 +1132,7 @@ export function App() {
           progress: 100,
           message: `Firmas actualizadas (v${report.signaturesVersion}).`,
           error: null,
+          isInitialSetup: false,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1017,6 +1141,7 @@ export function App() {
           progress: 0,
           message: msg,
           error: msg,
+          isInitialSetup: false,
         });
         showToast(`Error al actualizar firmas: ${msg}`);
       }
@@ -1662,9 +1787,14 @@ export function App() {
                 metrics={metrics}
                 dependencies={dependencies}
                 usbShield={settings.usbShield}
+                platform={platform}
+                freshclamState={freshclamState}
+                installingDeps={installingDeps}
                 oneClickState={oneClickState}
                 onRunOneClickCheck={handleRunOneClickCheck}
                 onRecheckDependencies={handleRecheckDependencies}
+                onInstallMissingDependencies={handleInstallMissingDependencies}
+                onRetryInitialSetup={() => void runInitialSignaturesSetup()}
                 onNavigate={setActiveTab}
               />
             )}

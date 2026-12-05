@@ -20,7 +20,10 @@ use crate::optimizer::{
 use crate::quarantine;
 use crate::scanner::{self, EicarTestResult, ScanMode, ScanOutcome, ScannerState};
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
-use crate::updater::{self, AppReleaseInfo, DependenciesReport, FreshclamState};
+use crate::updater::{
+    self, AppReleaseInfo, DepInstallState, DependenciesReport, FreshclamState,
+    InstallDependenciesResult,
+};
 use crate::usb_monitor::UsbMonitorState;
 
 const EVENT_ONE_CLICK_PROGRESS: &str = "one-click-progress";
@@ -196,6 +199,15 @@ pub fn add_history_entry(
 #[tauri::command]
 pub async fn check_dependencies(app: AppHandle) -> Result<DependenciesReport, String> {
     updater::check_dependencies(&app).await
+}
+
+/// Instala automáticamente `clamav` y `smartmontools` en Linux usando `pkexec` y vuelve a comprobar dependencias.
+#[tauri::command]
+pub async fn install_missing_dependencies(
+    app: AppHandle,
+    dep_install_state: State<'_, DepInstallState>,
+) -> Result<InstallDependenciesResult, String> {
+    updater::install_missing_dependencies(&app, &dep_install_state).await
 }
 
 /// Ejecuta `freshclam` emitiendo eventos de progreso y actualiza el estado de dependencias.

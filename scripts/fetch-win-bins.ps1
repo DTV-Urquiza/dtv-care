@@ -160,6 +160,11 @@ try {
     foreach ($dll in $clamDlls) {
         Copy-Item -Path $dll.FullName -Destination (Join-Path $BinDir $dll.Name) -Force
     }
+    $clamCerts = Get-ChildItem -Path $clamExtractDir -Directory -Filter "certs" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($clamCerts) {
+        Copy-Item -Path $clamCerts.FullName -Destination (Join-Path $BinDir "certs") -Recurse -Force
+        Write-Ok "Certificados CVD de ClamAV copiados en 'certs/'."
+    }
     Write-Ok "ClamAV preparado: clamscan.exe, freshclam.exe y $($clamDlls.Count) DLL(s)."
 
     # 2. smartmontools (smartctl.exe x64)
@@ -184,13 +189,13 @@ try {
 
     Write-Info "Extrayendo smartctl.exe (x64) con 7-Zip..."
     & $sevenZip e $smartInstaller "bin/smartctl.exe" "-o$smartExtractDir" -y | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "7-Zip falló al extraer bin/smartctl.exe (código $LASTEXITCODE)."
-    }
 
     $smartctlExe = Join-Path $smartExtractDir "smartctl.exe"
     if (-not (Test-Path $smartctlExe)) {
-        throw "No se localizó smartctl.exe tras extraer '$smartInstaller'."
+        & $sevenZip e $smartInstaller "smartctl.exe" -r "-o$smartExtractDir" -y | Out-Null
+    }
+    if (-not (Test-Path $smartctlExe)) {
+        throw "No se localizó smartctl.exe tras extraer '$smartInstaller' (código $LASTEXITCODE)."
     }
     Copy-Item -Path $smartctlExe -Destination (Join-Path $BinDir "smartctl.exe") -Force
     Write-Ok "smartctl.exe preparado correctamente."
@@ -201,6 +206,9 @@ try {
         if (-not (Test-Path $target)) {
             throw "Falta el binario requerido tras la preparación: $target"
         }
+    }
+    if (@(Get-ChildItem -Path $BinDir -Filter "*.dll" -ErrorAction SilentlyContinue).Count -eq 0) {
+        throw "Faltan las librerías DLL requeridas por ClamAV en '$BinDir'."
     }
 
     $files = Get-ChildItem -Path $BinDir -File | Where-Object { $_.Name -ne ".gitkeep" }

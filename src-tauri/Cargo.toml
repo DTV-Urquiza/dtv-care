@@ -1,6 +1,6 @@
 [package]
 name = "dtv-care"
-version = "1.0.0"
+version = "1.0.1"
 description = "DTV Care — Antivirus y Mantenimiento Inteligente"
 authors = ["José Guerrero — DTV Urquiza S.L."]
 license = "GPL-3.0-only"

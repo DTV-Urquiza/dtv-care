@@ -13,6 +13,7 @@ import type {
   ExportReportResult,
   FreshclamProgressEvent,
   HistoryEntry,
+  InstallDependenciesResult,
   OneClickCheckResult,
   OneClickProgressEvent,
   QuarantineItem,
@@ -93,6 +94,11 @@ export async function addHistoryEntry(input: {
 /** Detecta `clamscan`, `freshclam`, `smartctl` y el estado real de las firmas locales. */
 export async function checkDependencies(): Promise<DependenciesReport> {
   return tauriInvoke<DependenciesReport>("check_dependencies");
+}
+
+/** Instala automáticamente ClamAV y smartmontools en Linux vía pkexec y re-comprueba dependencias. */
+export async function installMissingDependencies(): Promise<InstallDependenciesResult> {
+  return tauriInvoke<InstallDependenciesResult>("install_missing_dependencies");
 }
 
 /** Ejecuta `freshclam` en el backend emitiendo eventos de progreso en tiempo real. */

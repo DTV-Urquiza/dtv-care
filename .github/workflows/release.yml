@@ -63,11 +63,28 @@ jobs:
       - name: Instalar dependencias frontend
         run: npm ci
 
+      - name: Asegurar carpeta segura de recursos en Linux
+        if: matrix.os == 'ubuntu-22.04'
+        run: mkdir -p src-tauri/resources/bin
+
       - name: Preparar binarios portátiles de Windows (ClamAV + smartctl.exe)
         if: matrix.os == 'windows-latest'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pwsh -ExecutionPolicy Bypass -File ./scripts/fetch-win-bins.ps1
+
+      - name: Verificar binarios portátiles Windows empaquetables
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $binDir = "src-tauri\resources\bin"
+          foreach ($f in @("clamscan.exe", "freshclam.exe", "smartctl.exe")) {
+            $path = Join-Path $binDir $f
+            if (-not (Test-Path $path)) { throw "Falta binario requerido: $path" }
+          }
+          $dlls = Get-ChildItem -Path $binDir -Filter "*.dll" -File
+          if ($dlls.Count -eq 0) { throw "No se encontraron archivos DLL en $binDir" }
+          Get-ChildItem -Path $binDir -File | Select-Object Name, @{Name="SizeKB";Expression={[Math]::Round($_.Length / 1KB, 1)}} | Format-Table -AutoSize
 
       - name: Compilar instaladores y adjuntar a la Release
         uses: tauri-apps/tauri-action@v0
@@ -81,9 +98,12 @@ jobs:
 
             Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla*).
 
-            ### Instaladores incluidos
-            - **Windows (x64):** Instaladores `.msi` y `.exe` (NSIS) con los binarios portátiles de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`** integrados.
-            - **Linux (x64):** Paquete `.deb` (Debian/Ubuntu) y binario portátil `.AppImage` (requiere `clamav` y `smartmontools` del sistema para las funciones nativas).
+            ### Instaladores automáticos (sin terminal)
+            - **Windows (x64):** Instaladores `.msi` y `.exe` (NSIS) todo-en-uno con los binarios portátiles de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`** integrados.
+            - **Linux (x64):**
+              - Paquete `.deb` (Debian/Ubuntu/Mint) con dependencias automáticas `clamav` y `smartmontools` al instalar con doble clic.
+              - Binario portátil `.AppImage` con botón gráfico **"Instalar componentes automáticamente"** en Inicio (sin terminal, vía `pkexec`).
+            - **Primera apertura automática:** Al iniciar por primera vez, DTV Care descarga automáticamente las firmas antivirus iniciales mostrando su progreso en Inicio.
 
             Consulta la [documentación y Wiki del proyecto](https://github.com/DTV-Urquiza/dtv-care/wiki) o contacta con soporte técnico en [dtvurquiza.com](https://dtvurquiza.com).
           releaseDraft: false

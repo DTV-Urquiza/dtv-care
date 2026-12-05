@@ -85,6 +85,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(scanner::ScannerState::default())
         .manage(updater::FreshclamState::default())
+        .manage(updater::DepInstallState::default())
         .manage(health::HealthState::default())
         .manage(commands::OneClickState::default())
         .manage(commands::TraySettingsState::new(true))
@@ -131,6 +132,7 @@ pub fn run() {
             commands::get_history,
             commands::add_history_entry,
             commands::check_dependencies,
+            commands::install_missing_dependencies,
             commands::update_clamav_signatures,
             commands::check_app_release,
             commands::start_scan,

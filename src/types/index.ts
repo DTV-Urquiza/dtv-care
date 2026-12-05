@@ -35,6 +35,15 @@ export interface DependenciesReport {
   signaturesUpdatedAt: string;
   databaseDir: string;
   freshclamConfPath: string;
+  platform?: string;
+}
+
+/** Resultado de instalar automáticamente componentes faltantes en Linux. */
+export interface InstallDependenciesResult {
+  success: boolean;
+  packageManager: string | null;
+  message: string;
+  report: DependenciesReport;
 }
 
 /** Evento de progreso en tiempo real de `freshclam`. */
@@ -53,6 +62,7 @@ export interface FreshclamUiState {
   progress: number;
   message: string;
   error: string | null;
+  isInitialSetup?: boolean;
 }
 
 /** Espacio libre y uso por volumen montado en el equipo. */

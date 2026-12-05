@@ -398,6 +398,14 @@ pub async fn start_scan_with_hooks(
     state.cancelled.store(false, Ordering::SeqCst);
 
     let mut cmd = updater::new_tokio_command(&clamscan_path);
+    #[cfg(target_os = "windows")]
+    if let Some(parent) = clamscan_path.parent() {
+        cmd.current_dir(parent);
+        let certs_dir = parent.join("certs");
+        if certs_dir.is_dir() {
+            cmd.env("CVD_CERTS_DIR", certs_dir);
+        }
+    }
     let db_arg = format!("--database={}", db_dir.display());
     cmd.arg(&db_arg).arg("--recursive");
 
@@ -955,6 +963,14 @@ pub async fn run_eicar_verification(
     let test_file_path = PathBuf::from(&test_file_str);
 
     let mut cmd = updater::new_tokio_command(&clamscan_path);
+    #[cfg(target_os = "windows")]
+    if let Some(parent) = clamscan_path.parent() {
+        cmd.current_dir(parent);
+        let certs_dir = parent.join("certs");
+        if certs_dir.is_dir() {
+            cmd.env("CVD_CERTS_DIR", certs_dir);
+        }
+    }
     cmd.arg(format!("--database={}", db_dir.display()))
         .arg(&test_file_path)
         .stdin(Stdio::null())

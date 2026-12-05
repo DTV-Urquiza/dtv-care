@@ -1,8 +1,10 @@
 import { useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   HardDrive,
   MemoryStick,
   RefreshCw,
@@ -14,6 +16,7 @@ import {
 import { TrafficBadge } from "../components/TrafficBadge";
 import type {
   DependencyStatus,
+  FreshclamUiState,
   HealthLevel,
   NavTab,
   OneClickCheckState,
@@ -26,9 +29,14 @@ interface InicioViewProps {
   metrics: SystemMetrics;
   dependencies: DependencyStatus[];
   usbShield: boolean;
+  platform: string;
+  freshclamState: FreshclamUiState;
+  installingDeps: boolean;
   oneClickState: OneClickCheckState;
   onRunOneClickCheck: () => void;
   onRecheckDependencies: () => Promise<void> | void;
+  onInstallMissingDependencies: () => Promise<void> | void;
+  onRetryInitialSetup: () => void;
   onNavigate: (tab: NavTab) => void;
 }
 
@@ -59,12 +67,23 @@ export function InicioView({
   metrics,
   dependencies,
   usbShield,
+  platform,
+  freshclamState,
+  installingDeps,
   oneClickState,
   onRunOneClickCheck,
   onRecheckDependencies,
+  onInstallMissingDependencies,
+  onRetryInitialSetup,
   onNavigate,
 }: InicioViewProps) {
   const [checkingDeps, setCheckingDeps] = useState(false);
+
+  const hasMissingDeps = dependencies.some((d) => !d.installed);
+  const showLinuxAutoInstall = platform === "linux" && hasMissingDeps;
+  const showInitialSetupBanner =
+    freshclamState.running ||
+    (Boolean(freshclamState.isInitialSetup) && Boolean(freshclamState.error));
 
   const ramPercent =
     metrics.ramTotalGb > 0
@@ -99,6 +118,80 @@ export function InicioView({
 
   return (
     <div className="space-y-6">
+      {showInitialSetupBanner && (
+        <section
+          className={`rounded-2xl border p-5 shadow-xs ${
+            freshclamState.running
+              ? "border-emerald-500/35 bg-emerald-500/10"
+              : "border-amber-500/35 bg-amber-500/10"
+          }`}
+        >
+          {freshclamState.running ? (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                    <RefreshCw className="h-5 w-5 animate-spin" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {freshclamState.isInitialSetup
+                        ? "Preparando protección inicial por primera vez..."
+                        : "Actualizando base de firmas antivirus..."}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                      {freshclamState.message ||
+                        "Conectando con los servidores oficiales de ClamAV..."}
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  {freshclamState.progress} %
+                </span>
+              </div>
+
+              <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${freshclamState.progress}%` }}
+                />
+              </div>
+
+              {freshclamState.isInitialSetup && (
+                <p className="mt-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  Esto solo ocurre la primera vez que abres DTV Care. Puedes seguir usando la
+                  aplicación mientras termina.
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    No se pudo completar la descarga inicial de firmas
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                    {freshclamState.error}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onRetryInitialSetup}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-amber-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Reintentar descarga de firmas
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Semáforo doble: Estado de Seguridad + Salud del Equipo */}
       <div className="grid gap-5 lg:grid-cols-2">
         {/* Tarjeta 1: Estado de Seguridad */}
@@ -378,15 +471,47 @@ export function InicioView({
               Herramientas internas que DTV Care utiliza para proteger y diagnosticar tu equipo.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleRecheckDeps}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${checkingDeps ? "animate-spin" : ""}`} />
-            Volver a comprobar
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {showLinuxAutoInstall && (
+              <button
+                type="button"
+                disabled={installingDeps || checkingDeps}
+                onClick={onInstallMissingDependencies}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {installingDeps ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    Instalando componentes...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" />
+                    Instalar componentes automáticamente
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={checkingDeps || installingDeps}
+              onClick={handleRecheckDeps}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${checkingDeps ? "animate-spin" : ""}`} />
+              Volver a comprobar
+            </button>
+          </div>
         </div>
+
+        {showLinuxAutoInstall && (
+          <p className="mt-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-200">
+            En Linux (`.AppImage`), pulsa <strong>Instalar componentes automáticamente</strong> y
+            DTV Care abrirá la ventana gráfica de contraseña del sistema para instalar{" "}
+            <code className="font-mono">clamav</code> y{" "}
+            <code className="font-mono">smartmontools</code> sin necesidad de abrir la terminal.
+          </p>
+        )}
 
         <div className="mt-4 grid gap-3 md:grid-cols-3">
           {dependencies.map((dep) => (

@@ -35,6 +35,13 @@ pub struct FreshclamState {
     pub running: Arc<AtomicBool>,
 }
 
+/// Estado gestionado para evitar instalaciones simultáneas de dependencias del sistema.
+#[derive(Default)]
+pub struct DepInstallState {
+    /// Indica si hay una instalación de componentes en curso.
+    pub running: Arc<AtomicBool>,
+}
+
 struct RunningGuard(Arc<AtomicBool>);
 
 impl Drop for RunningGuard {
@@ -91,6 +98,22 @@ pub struct DependenciesReport {
     pub database_dir: String,
     /// Ruta al archivo de configuración `app_data_dir/freshclam.conf`.
     pub freshclam_conf_path: String,
+    /// Plataforma detectada (`linux`, `windows`, `macos`).
+    pub platform: String,
+}
+
+/// Resultado de la instalación automática de componentes faltantes en Linux.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallDependenciesResult {
+    /// Indica si todas las dependencias requeridas quedaron operativas tras la instalación.
+    pub success: bool,
+    /// Gestor de paquetes empleado (`apt-get`, `dnf`, `pacman`) si se ejecutó instalación.
+    pub package_manager: Option<String>,
+    /// Mensaje legible en español para mostrar al usuario.
+    pub message: String,
+    /// Estado actualizado de todas las dependencias tras volver a comprobarlas.
+    pub report: DependenciesReport,
 }
 
 /// Evento emitido al frontend durante la ejecución de `freshclam`.
@@ -459,6 +482,7 @@ pub async fn check_dependencies(app: &AppHandle) -> Result<DependenciesReport, S
         signatures_updated_at: sigs.updated_at,
         database_dir: db_dir.to_string_lossy().to_string(),
         freshclam_conf_path: conf_path.to_string_lossy().to_string(),
+        platform: std::env::consts::OS.to_string(),
     })
 }
 
@@ -566,6 +590,14 @@ pub async fn run_freshclam_update(
     );
 
     let mut cmd = new_tokio_command(&freshclam_path);
+    #[cfg(target_os = "windows")]
+    if let Some(parent) = freshclam_path.parent() {
+        cmd.current_dir(parent);
+        let certs_dir = parent.join("certs");
+        if certs_dir.is_dir() {
+            cmd.env("CVD_CERTS_DIR", certs_dir);
+        }
+    }
     cmd.arg("--config-file")
         .arg(&conf_path)
         .arg("--datadir")
@@ -710,6 +742,181 @@ pub async fn run_freshclam_update(
     );
 
     check_dependencies(app).await
+}
+
+/// Instala automáticamente `clamav` y `smartmontools` en Linux usando `pkexec` sin abrir terminal.
+#[cfg(target_os = "linux")]
+pub async fn install_missing_dependencies(
+    app: &AppHandle,
+    state: &DepInstallState,
+) -> Result<InstallDependenciesResult, String> {
+    if state
+        .running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Ya hay una instalación de componentes en curso.".to_string());
+    }
+    let _guard = RunningGuard(Arc::clone(&state.running));
+
+    let started = Instant::now();
+    let initial_report = check_dependencies(app).await?;
+
+    let has_clamscan = initial_report
+        .dependencies
+        .iter()
+        .any(|d| d.id == "clamscan" && d.installed);
+    let has_freshclam = initial_report
+        .dependencies
+        .iter()
+        .any(|d| d.id == "freshclam" && d.installed);
+    let has_smartctl = initial_report
+        .dependencies
+        .iter()
+        .any(|d| d.id == "smartctl" && d.installed);
+
+    let missing_clamav = !has_clamscan || !has_freshclam;
+    let missing_smartctl = !has_smartctl;
+
+    if !missing_clamav && !missing_smartctl {
+        return Ok(InstallDependenciesResult {
+            success: true,
+            package_manager: None,
+            message: "Todos los componentes (ClamAV y smartmontools) ya están instalados y operativos."
+                .to_string(),
+            report: initial_report,
+        });
+    }
+
+    let pkexec_path = resolve_binary(app, "pkexec").ok_or_else(|| {
+        "No se encontró 'pkexec' para solicitar permisos gráficos. Instala 'clamav' y 'smartmontools' desde el gestor de paquetes de tu distribución."
+            .to_string()
+    })?;
+
+    let mut cmd = new_tokio_command(&pkexec_path);
+    let pm_name: &'static str;
+
+    if resolve_binary(app, "apt-get").is_some() {
+        pm_name = "apt-get";
+        let mut pkgs = Vec::new();
+        if missing_clamav {
+            pkgs.push("clamav");
+            pkgs.push("clamav-freshclam");
+        }
+        if missing_smartctl {
+            pkgs.push("smartmontools");
+        }
+        let shell_cmd = format!(
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
+            pkgs.join(" ")
+        );
+        cmd.arg("sh").arg("-c").arg(shell_cmd);
+    } else if resolve_binary(app, "dnf").is_some() {
+        pm_name = "dnf";
+        cmd.arg("dnf").arg("install").arg("-y");
+        if missing_clamav {
+            cmd.arg("clamav").arg("clamav-update");
+        }
+        if missing_smartctl {
+            cmd.arg("smartmontools");
+        }
+    } else if resolve_binary(app, "pacman").is_some() {
+        pm_name = "pacman";
+        cmd.arg("pacman").arg("-Sy").arg("--noconfirm").arg("--needed");
+        if missing_clamav {
+            cmd.arg("clamav");
+        }
+        if missing_smartctl {
+            cmd.arg("smartmontools");
+        }
+    } else {
+        return Err(
+            "No se detectó un gestor de paquetes compatible (apt-get, dnf o pacman). Instala manualmente clamav y smartmontools."
+                .to_string(),
+        );
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| {
+            "Tiempo de espera agotado al instalar los componentes del sistema.".to_string()
+        })?
+        .map_err(|e| format!("No se pudo lanzar la instalación con pkexec: {e}"))?;
+
+    if output.status.code() == Some(126) {
+        return Err("Instalación cancelada: no se concedieron permisos de administrador.".to_string());
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .last()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("código de salida {:?}", output.status.code()));
+        return Err(format!(
+            "No se pudieron instalar los componentes con {pm_name}: {detail}"
+        ));
+    }
+
+    let updated_report = check_dependencies(app).await?;
+    let all_installed = updated_report.dependencies.iter().all(|d| d.installed);
+    let message = if all_installed {
+        format!(
+            "Componentes instalados correctamente con {pm_name}. DTV Care está listo."
+        )
+    } else {
+        let missing_names: Vec<&str> = updated_report
+            .dependencies
+            .iter()
+            .filter(|d| !d.installed)
+            .map(|d| d.name.as_str())
+            .collect();
+        format!(
+            "Instalación ejecutada con {pm_name}, pero siguen faltando: {}.",
+            missing_names.join(", ")
+        )
+    };
+
+    let _ = storage::append_history(
+        app,
+        HistoryEntry {
+            id: storage::new_uid("h-deps"),
+            date: storage::format_timestamp_es(),
+            entry_type: "update".to_string(),
+            title: "Instalación automática de componentes".to_string(),
+            summary: message.clone(),
+            result: if all_installed { "emerald" } else { "amber" }.to_string(),
+            duration_label: storage::format_duration_es(started.elapsed().as_secs()),
+        },
+    );
+
+    Ok(InstallDependenciesResult {
+        success: all_installed,
+        package_manager: Some(pm_name.to_string()),
+        message,
+        report: updated_report,
+    })
+}
+
+/// Instala automáticamente `clamav` y `smartmontools` en Linux usando `pkexec` sin abrir terminal.
+#[cfg(not(target_os = "linux"))]
+pub async fn install_missing_dependencies(
+    _app: &AppHandle,
+    _state: &DepInstallState,
+) -> Result<InstallDependenciesResult, String> {
+    Err(
+        "La instalación automática de paquetes del sistema solo aplica en Linux. En Windows los componentes vienen incluidos con el instalador oficial de DTV Care."
+            .to_string(),
+    )
 }
 
 /// Resultado de consultar la última versión publicada en GitHub Releases.
