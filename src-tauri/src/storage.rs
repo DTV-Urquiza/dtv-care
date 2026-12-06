@@ -16,6 +16,8 @@ const SETTINGS_FILE: &str = "settings.json";
 const HISTORY_FILE: &str = "history.json";
 const QUARANTINE_FILE: &str = "quarantine.json";
 const MAX_HISTORY_ENTRIES: usize = 200;
+/// Versión vigente del Acuerdo de Licencia (GNU GPLv3) y Privacidad local.
+pub const CURRENT_EULA_VERSION: &str = "1.1.0";
 
 static STORAGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -27,24 +29,51 @@ fn lock_storage() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "Error al adquirir el bloqueo de almacenamiento local".to_string())
 }
 
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_eula_version() -> String {
+    CURRENT_EULA_VERSION.to_string()
+}
+
 /// Preferencias persistentes de la aplicación almacenadas en `settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     /// Tema visual seleccionado (`dark` o `light`).
+    #[serde(default = "default_theme")]
     pub theme: String,
     /// Activa o desactiva el escudo automático para unidades USB.
+    #[serde(default = "default_true", alias = "usb_shield")]
     pub usb_shield: bool,
     /// Indica si la aplicación debe permanecer minimizada en la bandeja del sistema.
+    #[serde(default = "default_true", alias = "minimize_to_tray")]
     pub minimize_to_tray: bool,
+    /// Indica si el usuario aceptó el acuerdo de licencia GPLv3 y la política de privacidad local.
+    #[serde(default, alias = "eula_accepted")]
+    pub eula_accepted: bool,
+    /// Versión del acuerdo EULA aceptado o vigente.
+    #[serde(default = "default_eula_version", alias = "eula_version")]
+    pub eula_version: String,
+    /// Fecha/hora legible en la que se aceptó el acuerdo de licencia.
+    #[serde(default, alias = "eula_accepted_at")]
+    pub eula_accepted_at: Option<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "dark".to_string(),
+            theme: default_theme(),
             usb_shield: true,
             minimize_to_tray: true,
+            eula_accepted: false,
+            eula_version: default_eula_version(),
+            eula_accepted_at: None,
         }
     }
 }
@@ -331,12 +360,32 @@ mod tests {
             theme: "light".to_string(),
             usb_shield: false,
             minimize_to_tray: true,
+            eula_accepted: true,
+            eula_version: CURRENT_EULA_VERSION.to_string(),
+            eula_accepted_at: Some("06/12/2026, 11:30".to_string()),
         };
         write_json_atomic(&file_path, &updated).expect("escribir atómico");
         let loaded: AppSettings = read_json_or_default(&file_path).expect("reemplazo atómico");
         assert_eq!(loaded, updated);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn settings_deserialize_v10_payload_without_eula_fields() {
+        let legacy_json = r#"{
+            "theme": "light",
+            "usbShield": false,
+            "minimizeToTray": true
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("deserializar settings legacy");
+        assert_eq!(parsed.theme, "light");
+        assert!(!parsed.usb_shield);
+        assert!(parsed.minimize_to_tray);
+        assert!(!parsed.eula_accepted);
+        assert_eq!(parsed.eula_version, CURRENT_EULA_VERSION);
+        assert_eq!(parsed.eula_accepted_at, None);
     }
 
     #[test]

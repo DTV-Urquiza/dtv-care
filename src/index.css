@@ -1,7 +1,20 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Scrollbars discretas adaptadas al tema activo */
+/* Suavizado base de tarjetas, enfoque accesible y scrollbars adaptadas al tema activo */
+@layer base {
+  body {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible {
+    outline: 2px solid rgb(16 185 129 / 0.7);
+    outline-offset: 2px;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

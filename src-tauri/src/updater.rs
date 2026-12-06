@@ -24,6 +24,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const CLAMAV_DB_DIR_NAME: &str = "clamav-db";
 const FRESHCLAM_CONF_NAME: &str = "freshclam.conf";
+#[cfg(target_os = "linux")]
+const SYSTEM_CLAMAV_DB_DIR: &str = "/var/lib/clamav";
 const EVENT_FRESHCLAM_PROGRESS: &str = "freshclam-progress";
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/DTV-Urquiza/dtv-care/releases/latest";
@@ -88,13 +90,17 @@ pub struct SignaturesInfo {
 pub struct DependenciesReport {
     /// Lista de herramientas comprobadas (`clamscan`, `freshclam`, `smartctl`).
     pub dependencies: Vec<DependencyStatus>,
-    /// Indica si existen firmas de virus listas para analizar.
+    /// Indica si existen firmas de virus listas para analizar (locales o respaldo del sistema).
     pub signatures_available: bool,
+    /// Indica si la carpeta local `app_data_dir/clamav-db` contiene firmas propias.
+    pub local_signatures_available: bool,
+    /// Indica si en Linux se están usando las firmas de `/var/lib/clamav` como respaldo de solo lectura.
+    pub using_system_fallback: bool,
     /// Versión actual de la base de firmas.
     pub signatures_version: String,
     /// Fecha formateada de la última actualización de firmas.
     pub signatures_updated_at: String,
-    /// Ruta al directorio de firmas `app_data_dir/clamav-db`.
+    /// Ruta al directorio efectivo de firmas usado para escanear.
     pub database_dir: String,
     /// Ruta al archivo de configuración `app_data_dir/freshclam.conf`.
     pub freshclam_conf_path: String,
@@ -223,6 +229,15 @@ pub fn resolve_binary(app: &AppHandle, name: &str) -> Option<PathBuf> {
         }
     }
 
+    #[cfg(unix)]
+    {
+        for fallback_dir in ["/usr/bin", "/usr/sbin", "/usr/local/bin"] {
+            if let Some(found) = find_in_dir(Path::new(fallback_dir), &candidates) {
+                return Some(found);
+            }
+        }
+    }
+
     None
 }
 
@@ -236,7 +251,26 @@ pub fn freshclam_conf_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(storage::app_data_dir(app)?.join(FRESHCLAM_CONF_NAME))
 }
 
-/// Garantiza que `app_data_dir/clamav-db` y `app_data_dir/freshclam.conf` existan y sean válidos.
+/// Genera una configuración mínima de `freshclam.conf` válida para usuarios sin privilegios.
+pub fn build_freshclam_conf(db_dir: &Path) -> String {
+    let db_str = db_dir.to_string_lossy();
+    let db_line = if db_str.contains(' ') {
+        format!("DatabaseDirectory \"{db_str}\"")
+    } else {
+        format!("DatabaseDirectory {db_str}")
+    };
+    format!(
+        "# Configuración autogenerada por DTV Care\n\
+         DatabaseMirror database.clamav.net\n\
+         {db_line}\n\
+         DNSDatabaseInfo current.cvd.clamav.net\n\
+         ConnectTimeout 30\n\
+         ReceiveTimeout 60\n\
+         Checks 12\n"
+    )
+}
+
+/// Garantiza que `app_data_dir/clamav-db` y `app_data_dir/freshclam.conf` existan y estén actualizados.
 pub fn ensure_clamav_env(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
     let db_dir = clamav_db_dir(app)?;
     fs::create_dir_all(&db_dir).map_err(|e| {
@@ -247,24 +281,14 @@ pub fn ensure_clamav_env(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
     })?;
 
     let conf_path = freshclam_conf_path(app)?;
-    if !conf_path.exists() {
-        let db_str = db_dir.to_string_lossy();
-        let db_line = if db_str.contains(' ') {
-            format!("DatabaseDirectory \"{db_str}\"")
-        } else {
-            format!("DatabaseDirectory {db_str}")
-        };
-        let conf_content = format!(
-            "# Configuración autogenerada por DTV Care\n\
-             {db_line}\n\
-             DatabaseMirror database.clamav.net\n\
-             Checks 12\n\
-             ConnectTimeout 30\n\
-             ReceiveTimeout 60\n\
-             ScriptedUpdates yes\n\
-             CompressLocalDatabase no\n"
-        );
-        fs::write(&conf_path, conf_content).map_err(|e| {
+    let expected_content = build_freshclam_conf(&db_dir);
+    let needs_write = match fs::read_to_string(&conf_path) {
+        Ok(existing) => existing != expected_content,
+        Err(_) => true,
+    };
+
+    if needs_write {
+        fs::write(&conf_path, expected_content).map_err(|e| {
             format!(
                 "No se pudo generar freshclam.conf en '{}': {e}",
                 conf_path.display()
@@ -275,21 +299,64 @@ pub fn ensure_clamav_env(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
     Ok((db_dir, conf_path))
 }
 
-/// Indica si el directorio de firmas contiene al menos una base `.cvd` o `.cld`.
+fn is_non_empty_cvd_or_cld(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    matches!(
+        path.extension()
+            .and_then(OsStr::to_str)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("cvd") | Some("cld")
+    )
+}
+
+/// Indica si el directorio de firmas contiene al menos una base `.cvd` o `.cld` no vacía.
 pub fn has_clamav_database(db_dir: &Path) -> bool {
+    let priority_files = [
+        "main.cvd",
+        "main.cld",
+        "daily.cvd",
+        "daily.cld",
+        "bytecode.cvd",
+        "bytecode.cld",
+    ];
+    if priority_files
+        .iter()
+        .any(|name| is_non_empty_cvd_or_cld(&db_dir.join(name)))
+    {
+        return true;
+    }
+
     let Ok(entries) = fs::read_dir(db_dir) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        if !path.is_file() {
-            return false;
+    entries
+        .flatten()
+        .any(|entry| is_non_empty_cvd_or_cld(&entry.path()))
+}
+
+/// Resuelve la carpeta efectiva de firmas: prioriza `app_data_dir/clamav-db` y en Linux
+/// usa `/var/lib/clamav` como respaldo de solo lectura si la local aún está vacía.
+pub fn resolve_effective_db_dir(app: &AppHandle) -> Result<(PathBuf, bool), String> {
+    let local_db = clamav_db_dir(app)?;
+    if has_clamav_database(&local_db) {
+        return Ok((local_db, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let system_db = Path::new(SYSTEM_CLAMAV_DB_DIR);
+        if has_clamav_database(system_db) {
+            return Ok((system_db.to_path_buf(), true));
         }
-        matches!(
-            path.extension().and_then(OsStr::to_str).map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("cvd") | Some("cld")
-        )
-    })
+    }
+
+    Ok((local_db, false))
 }
 
 fn parse_cvd_header_version(path: &Path) -> Option<(String, Option<String>)> {
@@ -390,13 +457,28 @@ fn parse_version_token(raw: &str) -> String {
     }
 }
 
-async fn probe_binary_version(app: &AppHandle, name: &str) -> (bool, String, Option<String>) {
+async fn probe_binary_version(
+    app: &AppHandle,
+    name: &str,
+    freshclam_conf: Option<&Path>,
+) -> (bool, String, Option<String>) {
     let Some(bin_path) = resolve_binary(app, name) else {
         return (false, "No disponible".to_string(), None);
     };
 
     let path_str = bin_path.to_string_lossy().to_string();
     let mut cmd = new_tokio_command(&bin_path);
+    #[cfg(target_os = "windows")]
+    if let Some(parent) = bin_path.parent() {
+        cmd.current_dir(parent);
+        let certs_dir = parent.join("certs");
+        if certs_dir.is_dir() {
+            cmd.env("CVD_CERTS_DIR", certs_dir);
+        }
+    }
+    if let Some(conf) = freshclam_conf {
+        cmd.arg(format!("--config-file={}", conf.display()));
+    }
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -421,12 +503,15 @@ async fn probe_binary_version(app: &AppHandle, name: &str) -> (bool, String, Opt
 
 /// Comprueba las dependencias nativas (`clamscan`, `freshclam`, `smartctl`) y la fecha de firmas.
 pub async fn check_dependencies(app: &AppHandle) -> Result<DependenciesReport, String> {
-    let (db_dir, conf_path) = ensure_clamav_env(app)?;
-    let sigs = read_signatures_info(&db_dir);
+    let (local_db_dir, conf_path) = ensure_clamav_env(app)?;
+    let (effective_db_dir, using_system_fallback) = resolve_effective_db_dir(app)?;
+    let local_signatures_available = has_clamav_database(&local_db_dir);
+    let sigs = read_signatures_info(&effective_db_dir);
 
-    let (clam_ok, clam_ver, clam_path) = probe_binary_version(app, "clamscan").await;
-    let (fresh_ok, fresh_ver, fresh_path) = probe_binary_version(app, "freshclam").await;
-    let (smart_ok, smart_ver, smart_path) = probe_binary_version(app, "smartctl").await;
+    let (clam_ok, clam_ver, clam_path) = probe_binary_version(app, "clamscan", None).await;
+    let (fresh_ok, fresh_ver, fresh_path) =
+        probe_binary_version(app, "freshclam", Some(&conf_path)).await;
+    let (smart_ok, smart_ver, smart_path) = probe_binary_version(app, "smartctl", None).await;
 
     let dependencies = vec![
         DependencyStatus {
@@ -437,6 +522,8 @@ pub async fn check_dependencies(app: &AppHandle) -> Result<DependenciesReport, S
             version: clam_ver,
             detail: if !clam_ok {
                 "No encontrado en recursos internos ni en el PATH del sistema.".to_string()
+            } else if using_system_fallback {
+                "Usando firmas del sistema (/var/lib/clamav) como respaldo de solo lectura mientras se sincroniza tu base local.".to_string()
             } else if sigs.available {
                 "Listo para analizar archivos, descargas y memorias USB.".to_string()
             } else {
@@ -453,6 +540,11 @@ pub async fn check_dependencies(app: &AppHandle) -> Result<DependenciesReport, S
             version: fresh_ver,
             detail: if !fresh_ok {
                 "No encontrado en recursos internos ni en el PATH del sistema.".to_string()
+            } else if using_system_fallback {
+                format!(
+                    "Respaldo /var/lib/clamav v{} ({}). Sincronizando copia local en segundo plano.",
+                    sigs.version, sigs.updated_at
+                )
             } else if sigs.available {
                 format!("Base de firmas v{} ({}).", sigs.version, sigs.updated_at)
             } else {
@@ -478,9 +570,11 @@ pub async fn check_dependencies(app: &AppHandle) -> Result<DependenciesReport, S
     Ok(DependenciesReport {
         dependencies,
         signatures_available: sigs.available,
+        local_signatures_available,
+        using_system_fallback,
         signatures_version: sigs.version,
         signatures_updated_at: sigs.updated_at,
-        database_dir: db_dir.to_string_lossy().to_string(),
+        database_dir: effective_db_dir.to_string_lossy().to_string(),
         freshclam_conf_path: conf_path.to_string_lossy().to_string(),
         platform: std::env::consts::OS.to_string(),
     })
@@ -520,19 +614,74 @@ async fn pump_stream<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Strin
     }
 }
 
+fn parse_size_to_bytes(token: &str) -> Option<f64> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_part, multiplier) = if let Some(n) = lower.strip_suffix("gib") {
+        (n, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix("mib") {
+        (n, 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix("kib") {
+        (n, 1024.0)
+    } else if let Some(n) = lower.strip_suffix("gb") {
+        (n, 1000.0 * 1000.0 * 1000.0)
+    } else if let Some(n) = lower.strip_suffix("mb") {
+        (n, 1000.0 * 1000.0)
+    } else if let Some(n) = lower.strip_suffix("kb") {
+        (n, 1000.0)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n, 1.0)
+    } else {
+        return None;
+    };
+    let val = num_part.trim().parse::<f64>().ok()?;
+    if val >= 0.0 {
+        Some(val * multiplier)
+    } else {
+        None
+    }
+}
+
 fn extract_percent(line: &str) -> Option<u8> {
-    let idx = line.find('%')?;
-    let prefix = &line[..idx];
-    let num_str: String = prefix
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let val = num_str.parse::<f32>().ok()?;
-    Some(val.round().clamp(0.0, 100.0) as u8)
+    if let Some(idx) = line.find('%') {
+        let prefix = &line[..idx];
+        let num_str: String = prefix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if let Ok(val) = num_str.parse::<f32>() {
+            return Some(val.round().clamp(0.0, 100.0) as u8);
+        }
+    }
+
+    // Formato ClamAV 1.4+: `Time: 1.4s, ETA: 25.5s [=> ] 1.20MiB/22.36MiB`
+    for token in line.split_whitespace() {
+        if let Some((done_str, total_str)) = token.split_once('/') {
+            if let (Some(done), Some(total)) = (
+                parse_size_to_bytes(done_str),
+                parse_size_to_bytes(total_str),
+            ) {
+                if total > 0.0 {
+                    let pct = ((done / total) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    return Some(pct);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_progress_bar_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("Time:") && trimmed.contains("ETA:") && trimmed.contains('[')
 }
 
 fn emit_freshclam(app: &AppHandle, event: FreshclamProgressEvent) {
@@ -579,7 +728,7 @@ pub async fn run_freshclam_update(
             progress: 5,
             message: "Conectando con los servidores oficiales de ClamAV...".to_string(),
             log_line: Some(format!(
-                "[{}] freshclam --config-file=\"{}\" --datadir=\"{}\"",
+                "[{}] freshclam --config-file=\"{}\" --datadir=\"{}\" --stdout",
                 Local::now().format("%H:%M:%S"),
                 conf_path.display(),
                 db_dir.display()
@@ -598,10 +747,9 @@ pub async fn run_freshclam_update(
             cmd.env("CVD_CERTS_DIR", certs_dir);
         }
     }
-    cmd.arg("--config-file")
-        .arg(&conf_path)
-        .arg("--datadir")
-        .arg(&db_dir)
+    cmd.arg(format!("--config-file={}", conf_path.display()))
+        .arg(format!("--datadir={}", db_dir.display()))
+        .arg("--stdout")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -625,7 +773,7 @@ pub async fn run_freshclam_update(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let (tx, mut rx) = mpsc::channel::<String>(128);
+    let (tx, mut rx) = mpsc::channel::<String>(256);
     if let Some(out) = stdout {
         let tx_out = tx.clone();
         tauri::async_runtime::spawn(async move {
@@ -641,12 +789,22 @@ pub async fn run_freshclam_update(
     drop(tx);
 
     let mut progress: u8 = 10;
-    let mut last_error_line: Option<String> = None;
+    let mut error_lines: Vec<String> = Vec::new();
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
 
     while let Some(line) = rx.recv().await {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("error:") || lower.contains("can't ") || lower.contains("failed") {
-            last_error_line = Some(line.clone());
+        let is_bar = is_progress_bar_line(&line);
+
+        if !is_bar
+            && (lower.contains("error:")
+                || lower.contains("can't ")
+                || lower.contains("failed")
+                || lower.contains("unable to"))
+        {
+            if error_lines.len() < 8 {
+                error_lines.push(line.clone());
+            }
         }
 
         if let Some(pct) = extract_percent(&line) {
@@ -661,7 +819,12 @@ pub async fn run_freshclam_update(
             progress = progress.max(92);
         }
 
-        let friendly = if lower.contains("downloading") {
+        if is_bar && last_progress_emit.elapsed() < Duration::from_millis(150) {
+            continue;
+        }
+        last_progress_emit = Instant::now();
+
+        let friendly = if is_bar || lower.contains("downloading") || lower.contains("trying to retrieve") {
             "Descargando base de firmas antivirus..."
         } else if lower.contains("testing database") {
             "Verificando integridad de las firmas..."
@@ -671,13 +834,19 @@ pub async fn run_freshclam_update(
             "Sincronizando base de amenazas ClamAV..."
         };
 
+        let log_line = if is_bar {
+            None
+        } else {
+            Some(format!("[{}] {line}", Local::now().format("%H:%M:%S")))
+        };
+
         emit_freshclam(
             app,
             FreshclamProgressEvent {
                 stage: "downloading".to_string(),
                 progress,
                 message: friendly.to_string(),
-                log_line: Some(format!("[{}] {line}", Local::now().format("%H:%M:%S"))),
+                log_line,
                 signatures_version: None,
                 signatures_updated_at: None,
             },
@@ -690,15 +859,41 @@ pub async fn run_freshclam_update(
         .map_err(|e| format!("Error esperando la finalización de freshclam: {e}"))?;
 
     if !status.success() {
-        let detail = last_error_line
-            .unwrap_or_else(|| format!("freshclam finalizó con código {:?}", status.code()));
+        let detail = if error_lines.is_empty() {
+            format!("freshclam finalizó con código {:?}", status.code())
+        } else {
+            error_lines.join(" | ")
+        };
         emit_freshclam(
             app,
             FreshclamProgressEvent {
                 stage: "error".to_string(),
                 progress,
                 message: format!("No se pudieron actualizar las firmas: {detail}"),
-                log_line: Some(format!("[{}] freshclam error: {detail}", Local::now().format("%H:%M:%S"))),
+                log_line: Some(format!(
+                    "[{}] freshclam error (código {:?}): {detail}",
+                    Local::now().format("%H:%M:%S"),
+                    status.code()
+                )),
+                signatures_version: None,
+                signatures_updated_at: None,
+            },
+        );
+        return Err(detail);
+    }
+
+    if !has_clamav_database(&db_dir) {
+        let detail = format!(
+            "freshclam finalizó sin errores, pero no se encontraron archivos .cvd/.cld válidos en '{}'.",
+            db_dir.display()
+        );
+        emit_freshclam(
+            app,
+            FreshclamProgressEvent {
+                stage: "error".to_string(),
+                progress,
+                message: detail.clone(),
+                log_line: Some(format!("[{}] ERROR: {detail}", Local::now().format("%H:%M:%S"))),
                 signatures_version: None,
                 signatures_updated_at: None,
             },
@@ -815,7 +1010,7 @@ pub async fn install_missing_dependencies(
         pm_name = "dnf";
         cmd.arg("dnf").arg("install").arg("-y");
         if missing_clamav {
-            cmd.arg("clamav").arg("clamav-update");
+            cmd.arg("clamav").arg("clamav-freshclam");
         }
         if missing_smartctl {
             cmd.arg("smartmontools");
@@ -1194,5 +1389,57 @@ mod tests {
 
         let up_to_date = parse_github_release_json(payload, "1.2.0").expect("parse release");
         assert!(!up_to_date.update_available);
+    }
+
+    #[test]
+    fn builds_valid_freshclam_conf_without_privileged_directives() {
+        let conf = build_freshclam_conf(Path::new("/home/pepe/.local/share/dtv care/clamav-db"));
+        assert!(conf.contains("DatabaseMirror database.clamav.net"));
+        assert!(conf.contains("DatabaseDirectory \"/home/pepe/.local/share/dtv care/clamav-db\""));
+        assert!(conf.contains("DNSDatabaseInfo current.cvd.clamav.net"));
+        assert!(conf.contains("ConnectTimeout 30"));
+        assert!(conf.contains("ReceiveTimeout 60"));
+        assert!(conf.contains("Checks 12"));
+        assert!(!conf.contains("Example"));
+        assert!(!conf.contains("DatabaseOwner"));
+        assert!(!conf.contains("/var/log"));
+    }
+
+    #[test]
+    fn extracts_percent_from_legacy_and_clamav14_progress() {
+        assert_eq!(extract_percent("Downloading daily.cvd [ 42%]"), Some(42));
+        assert_eq!(
+            extract_percent("Time:    1.4s, ETA:   25.5s [=>                       ]    1.20MiB/22.36MiB"),
+            Some(5)
+        );
+        assert_eq!(
+            extract_percent("Time:    0.8s, ETA:    0.0s [=======================> ]  262.19KiB/275.10KiB"),
+            Some(95)
+        );
+        assert_eq!(
+            extract_percent("Time:    0.5s, ETA:    0.0s [========================>]       512B/512B"),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn validates_non_empty_clamav_database_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtv-care-db-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("crear dir temporal");
+
+        assert!(!has_clamav_database(&dir));
+
+        let empty_cvd = dir.join("daily.cvd");
+        fs::write(&empty_cvd, b"").expect("escribir cvd vacío");
+        assert!(!has_clamav_database(&dir));
+
+        fs::write(&empty_cvd, b"ClamAV-VDB:test:28203:1").expect("escribir cvd válido");
+        assert!(has_clamav_database(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

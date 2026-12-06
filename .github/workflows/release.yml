@@ -98,12 +98,17 @@ jobs:
 
             Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla*).
 
+            ### Novedades destacadas en v__VERSION__
+            - **ClamAV reparado en Linux/Fedora y Windows:** configuración automática de `freshclam.conf`, dependencia `clamav-freshclam` en `.rpm`/`.deb`, respaldo de lectura en `/var/lib/clamav` y manejo exacto de códigos de salida en `clamscan` (incluyendo verificación EICAR).
+            - **Logo oficial de DTV Urquiza S.L.** e interfaz renovada en modo oscuro y claro.
+            - **Pantalla de Acuerdo de Licencia (GNU GPLv3) y Privacidad 100 % Local** obligatoria en la primera apertura y consultable desde Ajustes.
+
             ### Instaladores automáticos (sin terminal)
             - **Windows (x64):** Instaladores `.msi` y `.exe` (NSIS) todo-en-uno con los binarios portátiles de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`** integrados.
             - **Linux (x64):**
-              - Paquete `.deb` (Debian/Ubuntu/Mint) con dependencias automáticas `clamav` y `smartmontools` al instalar con doble clic.
+              - Paquete `.deb` (Debian/Ubuntu/Mint) con dependencias automáticas `clamav`, `clamav-freshclam` y `smartmontools` al instalar con doble clic.
               - Binario portátil `.AppImage` con botón gráfico **"Instalar componentes automáticamente"** en Inicio (sin terminal, vía `pkexec`).
-            - **Primera apertura automática:** Al iniciar por primera vez, DTV Care descarga automáticamente las firmas antivirus iniciales mostrando su progreso en Inicio.
+            - **Primera apertura segura:** Tras aceptar el acuerdo de licencia y privacidad local, DTV Care descarga automáticamente las firmas antivirus iniciales mostrando su progreso en Inicio.
 
             Consulta la [documentación y Wiki del proyecto](https://github.com/DTV-Urquiza/dtv-care/wiki) o contacta con soporte técnico en [dtvurquiza.com](https://dtvurquiza.com).
           releaseDraft: false

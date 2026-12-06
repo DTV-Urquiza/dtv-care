@@ -3,6 +3,26 @@
 Todos los cambios relevantes de **DTV Care** se documentan en este archivo.
 El formato sigue la especificación [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto utiliza [Versionado Semántico (SemVer)](https://semver.org/lang/es/).
 
+## [1.1.0] - 2026-12-06
+
+### Añadido
+- **Acuerdo de Licencia (EULA gratuito GNU GPLv3) y Política de Privacidad 100 % Local:**
+  - Pantalla obligatoria de primera apertura con aceptación explícita (checkbox + botones *Aceptar y continuar* y *Salir*) y bloqueo de conexiones automáticas iniciales hasta aceptar el acuerdo.
+  - Persistencia atómica en `settings.json` (`eulaAccepted`, `eulaVersion`, `eulaAcceptedAt`), consultable en todo momento desde **Ajustes → Licencia y Privacidad** o desde la insignia **"100 % Privado · Procesado en local"** de la barra lateral.
+- **Logo oficial de DTV Urquiza S.L.:**
+  - Integrado en la barra lateral, cabecera del acuerdo de licencia/privacidad, modal de **Soporte DTV Urquiza**, `README.md`, favicon y todos los iconos nativos de aplicación y bandeja regenerados (`npx tauri icon assets/logo.png`).
+- **Renovación visual profesional (UI/UX en modo oscuro y claro):**
+  - Nueva tarjeta hero en **Inicio** con estado global del equipo a simple vista, botón destacado **Revisión Completa en 1 Clic** y acción directa de actualización de firmas en la tarjeta de dependencias.
+  - Tarjetas interactivas de selección de modo de análisis en **Antivirus**, zona *drag & drop* renovada, contador en vivo y aviso claro de errores reales de `clamscan`.
+
+### Corregido
+- **Reparación completa de ClamAV (`freshclam` + `clamscan`) en Fedora/Linux y Windows:**
+  - Corregido el paquete de actualización en Fedora/DNF de `clamav-update` (inexistente) a `clamav-freshclam`, y añadido `clamav-freshclam` a `bundle.linux.rpm.depends` y `bundle.linux.deb.depends`.
+  - Reescritura automática de `app_data_dir/freshclam.conf` con configuración mínima válida para usuario sin privilegios (`DatabaseMirror`, `DatabaseDirectory`, `DNSDatabaseInfo`, `ConnectTimeout`, `ReceiveTimeout`, `Checks`).
+  - Invocación corregida de `freshclam` con `--config-file=<ruta> --datadir=<ruta> --stdout` (y `--config-file=<ruta>` al sondear `freshclam --version`), además de parseo de progreso `MiB/MiB` de ClamAV 1.4+.
+  - Respaldo automático de solo lectura en Linux a `/var/lib/clamav` cuando `app_data_dir/clamav-db` aún está vacía para permitir análisis desde el minuto 1.
+  - Manejo estricto de códigos de salida de `clamscan`: `0` = limpio, `1` = amenaza detectada (nunca error), `2` = error real mostrando `stderr` legible en frontend y acordeón técnico (incluyendo prueba EICAR).
+
 ## [1.0.1] - 2026-12-06
 
 ### Añadido

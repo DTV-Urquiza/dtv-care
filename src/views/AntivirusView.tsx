@@ -4,13 +4,17 @@ import {
   CheckCircle2,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   Play,
   RefreshCw,
   ScanSearch,
+  ShieldAlert,
   ShieldCheck,
   Square,
+  Trash2,
   Upload,
   X,
+  Zap,
 } from "lucide-react";
 import { TechLogAccordion } from "../components/TechLogAccordion";
 import { TrafficBadge } from "../components/TrafficBadge";
@@ -35,6 +39,7 @@ interface AntivirusViewProps {
   onUpdateSignatures: () => Promise<void> | void;
   onAddCustomPaths: (paths: string[]) => void;
   onRemoveCustomPath: (path: string) => void;
+  onClearCustomPaths: () => void;
 }
 
 const MODE_LABELS: Record<ScanMode, string> = {
@@ -43,7 +48,7 @@ const MODE_LABELS: Record<ScanMode, string> = {
   custom: "Análisis Personalizado",
 };
 
-/** Vista Antivirus con análisis rápido/completo/personalizado, drag & drop nativo y logs técnicos. */
+/** Vista Antivirus con selector visual de modos, drag & drop nativo, progreso en vivo y logs técnicos. */
 export function AntivirusView({
   security,
   scanState,
@@ -53,8 +58,10 @@ export function AntivirusView({
   onUpdateSignatures,
   onAddCustomPaths,
   onRemoveCustomPath,
+  onClearCustomPaths,
 }: AntivirusViewProps) {
   const [isDragging, setIsDragging] = useState(false);
+  const [selectedMode, setSelectedMode] = useState<ScanMode>("quick");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const addPathsRef = useRef(onAddCustomPaths);
   addPathsRef.current = onAddCustomPaths;
@@ -76,6 +83,7 @@ export function AntivirusView({
       } else if (payload.type === "drop") {
         setIsDragging(false);
         if (payload.paths.length > 0) {
+          setSelectedMode("custom");
           addPathsRef.current(payload.paths);
         }
       }
@@ -102,6 +110,7 @@ export function AntivirusView({
   };
 
   const handlePickFiles = async () => {
+    setSelectedMode("custom");
     if (isTauriRuntime()) {
       const selected = await pickNativePaths(false);
       if (selected.length > 0) {
@@ -113,6 +122,7 @@ export function AntivirusView({
   };
 
   const handlePickFolders = async () => {
+    setSelectedMode("custom");
     if (isTauriRuntime()) {
       const selected = await pickNativePaths(true);
       if (selected.length > 0) {
@@ -125,6 +135,7 @@ export function AntivirusView({
 
   const handleFilesSelected = (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    setSelectedMode("custom");
     const names = Array.from(files).map((f) => f.name);
     onAddCustomPaths(names);
   };
@@ -154,10 +165,10 @@ export function AntivirusView({
   return (
     <div className="space-y-6">
       {/* Cabecera de estado de firmas y botón freshclam */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+      <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-start gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
               <ShieldCheck className="h-6 w-6" />
             </div>
             <div>
@@ -165,7 +176,16 @@ export function AntivirusView({
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
                   Protección Antivirus (ClamAV)
                 </h2>
-                <TrafficBadge level={security.level} label={signaturesBadge} />
+                <TrafficBadge
+                  level={security.level}
+                  label={signaturesBadge}
+                  pulse={updatingSigs}
+                />
+                {security.usingSystemFallback && (
+                  <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    Respaldo /var/lib/clamav
+                  </span>
+                )}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Última actualización de firmas: <strong>{security.signaturesUpdatedAt}</strong> ·
@@ -178,7 +198,7 @@ export function AntivirusView({
             type="button"
             disabled={isRunning || updatingSigs}
             onClick={handleUpdateSignatures}
-            className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
           >
             <RefreshCw className={`h-4 w-4 ${updatingSigs ? "animate-spin" : ""}`} />
             {updatingSigs ? `Actualizando (${freshclamState.progress} %)...` : "Actualizar firmas"}
@@ -194,8 +214,8 @@ export function AntivirusView({
             }`}
           >
             {freshclamState.error ? (
-              <p className="flex items-center gap-2 font-medium">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
+              <p className="flex items-start gap-2 font-medium">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>{freshclamState.error}</span>
               </p>
             ) : (
@@ -220,11 +240,26 @@ export function AntivirusView({
         )}
       </section>
 
-      {/* Modos de análisis */}
+      {/* Selector visual interactivo de modo de análisis */}
       <section className="grid gap-4 md:grid-cols-3">
-        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <div
+          onClick={() => setSelectedMode("quick")}
+          className={`flex cursor-pointer flex-col justify-between rounded-2xl border bg-white p-5 shadow-xs transition dark:bg-slate-900/80 ${
+            selectedMode === "quick"
+              ? "border-emerald-500/60 ring-1 ring-emerald-500/30"
+              : "border-slate-200/90 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700"
+          }`}
+        >
           <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                <Zap className="h-5 w-5" />
+              </div>
+              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                Recomendado
+              </span>
+            </div>
+            <h3 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
               Análisis Rápido
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -234,8 +269,12 @@ export function AntivirusView({
           </div>
           <button
             type="button"
-            disabled={isRunning || updatingSigs}
-            onClick={() => onStartScan("quick")}
+            disabled={isRunning}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedMode("quick");
+              void onStartScan("quick");
+            }}
             className="mt-4 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Play className="h-4 w-4" />
@@ -243,9 +282,24 @@ export function AntivirusView({
           </button>
         </div>
 
-        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <div
+          onClick={() => setSelectedMode("full")}
+          className={`flex cursor-pointer flex-col justify-between rounded-2xl border bg-white p-5 shadow-xs transition dark:bg-slate-900/80 ${
+            selectedMode === "full"
+              ? "border-emerald-500/60 ring-1 ring-emerald-500/30"
+              : "border-slate-200/90 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700"
+          }`}
+        >
           <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <HardDrive className="h-5 w-5" />
+              </div>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                En profundidad
+              </span>
+            </div>
+            <h3 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
               Análisis Completo
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -255,8 +309,12 @@ export function AntivirusView({
           </div>
           <button
             type="button"
-            disabled={isRunning || updatingSigs}
-            onClick={() => onStartScan("full")}
+            disabled={isRunning}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedMode("full");
+              void onStartScan("full");
+            }}
             className="mt-4 inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-300"
           >
             <ScanSearch className="h-4 w-4" />
@@ -264,9 +322,24 @@ export function AntivirusView({
           </button>
         </div>
 
-        <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <div
+          onClick={() => setSelectedMode("custom")}
+          className={`flex cursor-pointer flex-col justify-between rounded-2xl border bg-white p-5 shadow-xs transition dark:bg-slate-900/80 ${
+            selectedMode === "custom"
+              ? "border-emerald-500/60 ring-1 ring-emerald-500/30"
+              : "border-slate-200/90 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700"
+          }`}
+        >
           <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <FolderOpen className="h-5 w-5" />
+              </div>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                A medida
+              </span>
+            </div>
+            <h3 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
               Análisis Personalizado
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -276,8 +349,12 @@ export function AntivirusView({
           </div>
           <button
             type="button"
-            disabled={isRunning || updatingSigs || scanState.customPaths.length === 0}
-            onClick={() => onStartScan("custom", scanState.customPaths)}
+            disabled={isRunning || scanState.customPaths.length === 0}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedMode("custom");
+              void onStartScan("custom", scanState.customPaths);
+            }}
             className="mt-4 inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
           >
             <FolderOpen className="h-4 w-4" />
@@ -289,7 +366,7 @@ export function AntivirusView({
       </section>
 
       {/* Selector + zona drag & drop para Análisis Personalizado */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+      <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -326,6 +403,16 @@ export function AntivirusView({
               <FolderPlus className="h-3.5 w-3.5" />
               Elegir carpeta...
             </button>
+            {scanState.customPaths.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearCustomPaths}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-500/20 dark:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Vaciar
+              </button>
+            )}
           </div>
         </div>
 
@@ -333,18 +420,21 @@ export function AntivirusView({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`mt-4 flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-7 text-center transition ${
+          className={`mt-4 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-8 text-center transition ${
             isDragging
-              ? "border-emerald-500 bg-emerald-500/10"
-              : "border-slate-300 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-950/50"
+              ? "scale-[1.005] border-emerald-500 bg-emerald-500/10"
+              : "border-slate-300 bg-slate-50/80 dark:border-slate-700 dark:bg-slate-950/50"
           }`}
         >
-          <Upload className="h-7 w-7 text-emerald-500" />
-          <p className="mt-2 text-sm font-medium text-slate-700 dark:text-slate-200">
-            Arrastra y suelta archivos o carpetas aquí
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+            <Upload className="h-6 w-6" />
+          </div>
+          <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
+            Arrastra y suelta archivos, carpetas o unidades USB aquí
           </p>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Solo se analizarán los elementos que selecciones; las amenazas se aíslan en Cuarentena.
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Solo se analizarán los elementos que selecciones; las amenazas se aíslan en Cuarentena (
+            <code className="font-mono">.dtvq</code>).
           </p>
         </div>
 
@@ -372,9 +462,9 @@ export function AntivirusView({
         )}
       </section>
 
-      {/* Progreso en vivo con botón Cancelar */}
+      {/* Progreso en vivo con contador y botón Cancelar */}
       {scanState.status !== "idle" && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -382,7 +472,7 @@ export function AntivirusView({
                   {scanState.mode ? MODE_LABELS[scanState.mode] : "Análisis antivirus"}
                 </h3>
                 {scanState.status === "running" && (
-                  <TrafficBadge level="amber" label="Analizando en vivo" />
+                  <TrafficBadge level="amber" label="Analizando en vivo" pulse />
                 )}
                 {scanState.status === "completed" && (
                   <TrafficBadge
@@ -425,11 +515,14 @@ export function AntivirusView({
           </div>
 
           <div className="mt-4">
-            <div className="mb-1.5 flex items-center justify-between text-xs">
-              <span className="text-slate-600 dark:text-slate-300">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
                 {scanState.totalEstimatedFiles > 0
                   ? `${scanState.scannedFiles.toLocaleString("es-ES")} / ${scanState.totalEstimatedFiles.toLocaleString("es-ES")} archivos revisados`
                   : `${scanState.scannedFiles.toLocaleString("es-ES")} archivos revisados`}
+                {scanState.threatsFound > 0
+                  ? ` · ${scanState.threatsFound} amenaza(s) detectada(s)`
+                  : ""}
               </span>
               <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
                 {scanState.progress} %
@@ -446,6 +539,21 @@ export function AntivirusView({
               />
             </div>
           </div>
+
+          {scanState.status === "error" && (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <p className="font-semibold">
+                  {scanState.errorMessage || "El motor ClamAV devolvió un error."}
+                </p>
+                <p className="mt-0.5 opacity-90">
+                  Despliega «Ver detalles técnicos» justo debajo para consultar el mensaje completo
+                  del motor.
+                </p>
+              </div>
+            </div>
+          )}
 
           {scanState.status === "completed" && (
             <p className="mt-3 flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300">

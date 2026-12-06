@@ -1,20 +1,21 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Logotipo de DTV Care" width="128" height="128" />
+  <img src="assets/logo.png" alt="Logotipo oficial de DTV Urquiza S.L. — DTV Care" width="144" height="144" />
 </p>
 
 <h1 align="center">DTV Care</h1>
 
 <p align="center">
   <strong>Antivirus y Mantenimiento Inteligente</strong><br />
-  Protección preventiva con ClamAV, diagnóstico físico de discos S.M.A.R.T., limpieza segura y actualización de programas para Windows y Linux.
+  Protección preventiva con ClamAV, diagnóstico físico de discos S.M.A.R.T., limpieza segura y actualización de programas para Windows y Linux — <strong>100 % procesado en local</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/DTV-Urquiza/dtv-care/releases"><img src="https://img.shields.io/badge/versión-v1.0.1-10b981?style=for-the-badge" alt="Versión v1.0.1" /></a>
+  <a href="https://github.com/DTV-Urquiza/dtv-care/releases"><img src="https://img.shields.io/badge/versión-v1.1.0-10b981?style=for-the-badge" alt="Versión v1.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licencia-GNU%20GPLv3-0f172a?style=for-the-badge&logo=gnu&logoColor=white" alt="Licencia GNU GPLv3" /></a>
   <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-24c8db?style=for-the-badge&logo=tauri&logoColor=white" alt="Tauri v2" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-ea580c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" /></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-0284c7?style=for-the-badge&logo=react&logoColor=white" alt="React" /></a>
+  <img src="https://img.shields.io/badge/privacidad-100%25%20Local-059669?style=for-the-badge" alt="Privacidad 100% Local" />
   <img src="https://img.shields.io/badge/plataforma-Windows%20%26%20Linux-334155?style=for-the-badge" alt="Windows & Linux" />
 </p>
 
@@ -67,9 +68,11 @@
 
 Descarga el instalador correspondiente a tu sistema operativo desde la página de [Releases en GitHub](https://github.com/DTV-Urquiza/dtv-care/releases):
 
-- **Windows 10 / 11 (x64):** descarga el instalador `.exe` (NSIS) o `.msi`. Incluye integrados de serie los binarios portátiles oficiales de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`**, sin instalar nada adicional. Al abrir la app por primera vez, descargará automáticamente la base inicial de firmas de virus.
-- **Linux (Ubuntu / Debian / Mint — paquete `.deb`):** haz doble clic en el archivo `.deb` e instálalo desde tu tienda o gestor gráfico de software; declarará automáticamente `clamav` y `smartmontools` como dependencias del sistema sin abrir la terminal.
-- **Linux (universal — `.AppImage`):** dale permisos de ejecución y ábrelo; si faltan `clamav` o `smartmontools`, pulsa **"Instalar componentes automáticamente"** en **Inicio** (pedirá tu contraseña en ventana gráfica con `pkexec`, sin terminal).
+- **Windows 10 / 11 (x64):** descarga el instalador `.exe` (NSIS) o `.msi`. Incluye integrados de serie los binarios portátiles oficiales de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`**, sin instalar nada adicional.
+- **Linux (Fedora / RHEL — paquete `.rpm`):** incluye automáticamente como dependencias `clamav`, `clamav-freshclam` y `smartmontools` (`sudo dnf install ./DTV.Care_1.1.0_x86_64.rpm`).
+- **Linux (Ubuntu / Debian / Mint — paquete `.deb`):** haz doble clic en el archivo `.deb` e instálalo desde tu tienda o gestor gráfico de software; declara automáticamente `clamav`, `clamav-freshclam` y `smartmontools` como dependencias.
+- **Linux (universal — `.AppImage`):** dale permisos de ejecución y ábrelo; si faltan `clamav`, `clamav-freshclam` o `smartmontools`, pulsa **"Instalar componentes automáticamente"** en **Inicio** (pedirá tu contraseña en ventana gráfica con `pkexec`, sin terminal).
+- **Acuerdo de Licencia y Privacidad 100 % Local:** al abrir la app por primera vez solicita aceptar el acuerdo gratuito **GNU GPLv3** y muestra las únicas conexiones transparentes (firmas ClamAV, comprobación de versión en GitHub y enlaces abiertos manualmente por el usuario). No envía telemetría ni sube archivos.
 
 ### Compilación desde el código fuente
 

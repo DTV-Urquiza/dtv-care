@@ -4,9 +4,11 @@ import {
   CheckCircle2,
   ExternalLink,
   FlaskConical,
+  Lock,
   Minimize2,
   Moon,
   RefreshCw,
+  Scale,
   ShieldCheck,
   Sun,
   Usb,
@@ -29,9 +31,10 @@ interface AjustesViewProps {
   onToggleMinimizeToTray: () => void;
   onCheckAppRelease: () => Promise<AppReleaseInfo | null>;
   onRunEicarTest: () => Promise<EicarTestResult | null> | EicarTestResult | null | void;
+  onOpenEulaReview: () => void;
 }
 
-/** Vista de Ajustes con tema persistente, interruptores de protección, releases GitHub y test EICAR. */
+/** Vista de Ajustes con tema persistente, interruptores de protección, licencia/privacidad y test EICAR. */
 export function AjustesView({
   settings,
   appRelease,
@@ -40,6 +43,7 @@ export function AjustesView({
   onToggleMinimizeToTray,
   onCheckAppRelease,
   onRunEicarTest,
+  onOpenEulaReview,
 }: AjustesViewProps) {
   const [checkingVersion, setCheckingVersion] = useState(false);
   const [versionError, setVersionError] = useState<string | null>(null);
@@ -348,6 +352,39 @@ export function AjustesView({
           </div>
         </section>
       </div>
+
+      {/* Licencia GNU GPLv3 y Privacidad 100 % Local */}
+      <section className="flex flex-col justify-between gap-4 rounded-2xl border border-emerald-500/30 bg-white p-5 shadow-xs sm:flex-row sm:items-center dark:bg-slate-900/80">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+            <Lock className="h-5 w-5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Licencia y Privacidad 100 % Local
+              </h3>
+              <TrafficBadge level="emerald" label="Sin telemetría" />
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Software gratuito bajo licencia {BRANDING.license}. Tus archivos y diagnósticos se
+              procesan íntegramente en este equipo
+              {settings.eulaAcceptedAt
+                ? ` · Acuerdo v${settings.eulaVersion} aceptado el ${settings.eulaAcceptedAt}.`
+                : "."}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenEulaReview}
+          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+        >
+          <Scale className="h-4 w-4 text-emerald-500" />
+          Ver Licencia y Privacidad
+        </button>
+      </section>
     </div>
   );
 }

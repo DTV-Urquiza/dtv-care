@@ -372,7 +372,8 @@ pub async fn start_scan_with_hooks(
     }
 
     let prep_result = (|| -> Result<(PathBuf, PathBuf, PathBuf, Vec<PathBuf>), String> {
-        let (db_dir, _conf_path) = updater::ensure_clamav_env(app)?;
+        updater::ensure_clamav_env(app)?;
+        let (db_dir, _using_fallback) = updater::resolve_effective_db_dir(app)?;
         if !updater::has_clamav_database(&db_dir) {
             return Err(
                 "No hay firmas antivirus descargadas en clamav-db. Pulsa «Actualizar firmas» primero."
@@ -514,6 +515,7 @@ pub async fn start_scan_with_hooks(
         let mut current_file = "Analizando archivos...".to_string();
         let mut pending_logs: Vec<String> = Vec::new();
         let mut pending_quarantine: Vec<QuarantineItem> = Vec::new();
+        let mut stderr_lines: Vec<String> = Vec::new();
         let mut last_error_msg: Option<String> = None;
         let mut last_emit = Instant::now();
 
@@ -528,14 +530,19 @@ pub async fn start_scan_with_hooks(
                 StreamItem::Stderr(line) => {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        last_error_msg = Some(trimmed.to_string());
-                        if pending_logs.len() < MAX_EVENT_LOG_LINES {
+                        let is_progress = trimmed.starts_with("Loading:")
+                            || trimmed.starts_with("Compiling:");
+                        if !is_progress {
+                            if stderr_lines.len() < 20 {
+                                stderr_lines.push(trimmed.to_string());
+                            }
+                            last_error_msg = Some(trimmed.to_string());
                             pending_logs.push(format!(
                                 "[{}] [stderr] {trimmed}",
                                 Local::now().format("%H:%M:%S")
                             ));
+                            force_emit = true;
                         }
-                        force_emit = true;
                     }
                 }
                 StreamItem::Stdout(line) => match parse_clamscan_line(&line) {
@@ -721,19 +728,13 @@ pub async fn start_scan_with_hooks(
         }
 
         let exit_code = exit_status.and_then(|s| s.code());
-        let fatal_error = match exit_code {
-            Some(0) | Some(1) => false,
-            Some(2) if final_scanned > 0 => false,
-            None if final_scanned > 0 => false,
-            _ => true,
-        };
+        let fatal_error = classify_clamscan_exit(exit_code, final_scanned, final_threats);
 
         if fatal_error {
-            let reason = last_error_msg
-                .unwrap_or_else(|| format!("clamscan finalizó con código {exit_code:?}."));
+            let reason = format_clamscan_error_reason(exit_code, &stderr_lines, last_error_msg);
             let summary = format!("Error en el análisis antivirus: {reason}");
             pending_logs.push(format!(
-                "[{}] ERROR: {reason}",
+                "[{}] ERROR (código {exit_code:?}): {reason}",
                 Local::now().format("%H:%M:%S")
             ));
 
@@ -844,6 +845,45 @@ pub async fn start_scan_with_hooks(
     Ok(())
 }
 
+fn classify_clamscan_exit(exit_code: Option<i32>, scanned_files: u64, threats_found: u32) -> bool {
+    match exit_code {
+        Some(0) | Some(1) => false,
+        Some(2) | None => scanned_files == 0 && threats_found == 0,
+        Some(_) => true,
+    }
+}
+
+fn format_clamscan_error_reason(
+    exit_code: Option<i32>,
+    stderr_lines: &[String],
+    last_error_msg: Option<String>,
+) -> String {
+    let prioritized: Vec<&str> = stderr_lines
+        .iter()
+        .filter(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("libclamav error")
+                || l.contains("error:")
+                || l.contains("can't ")
+                || l.contains("no supported database")
+        })
+        .map(String::as_str)
+        .collect();
+
+    if !prioritized.is_empty() {
+        return prioritized.join(" | ");
+    }
+    if !stderr_lines.is_empty() {
+        return stderr_lines
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    last_error_msg.unwrap_or_else(|| format!("clamscan finalizó con código {exit_code:?}."))
+}
+
 fn compute_progress(scanned_files: u64, total_estimated: u64) -> u8 {
     if total_estimated > 0 {
         let pct = (scanned_files.saturating_mul(95)) / total_estimated;
@@ -947,7 +987,8 @@ pub async fn run_eicar_verification(
     }
 
     let started = Instant::now();
-    let (db_dir, _) = updater::ensure_clamav_env(app)?;
+    updater::ensure_clamav_env(app)?;
+    let (db_dir, _) = updater::resolve_effective_db_dir(app)?;
     if !updater::has_clamav_database(&db_dir) {
         return Err(
             "No hay firmas ClamAV descargadas en clamav-db. Pulsa «Actualizar firmas» en Antivirus primero."
@@ -989,9 +1030,10 @@ pub async fn run_eicar_verification(
     let stderr_str = String::from_utf8_lossy(&output.stderr);
 
     let mut raw_logs = Vec::new();
+    let mut stderr_lines = Vec::new();
     let mut detected_threat: Option<String> = None;
 
-    for line in stdout_str.lines().chain(stderr_str.lines()) {
+    for line in stdout_str.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1002,6 +1044,24 @@ pub async fn run_eicar_verification(
         }
     }
 
+    for line in stderr_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Loading:")
+            || trimmed.starts_with("Compiling:")
+        {
+            continue;
+        }
+        stderr_lines.push(trimmed.to_string());
+        raw_logs.push(format!("[stderr] {trimmed}"));
+        if detected_threat.is_none() {
+            if let ClamLine::ThreatFound { threat, .. } = parse_clamscan_line(trimmed) {
+                detected_threat = Some(threat);
+            }
+        }
+    }
+
+    let exit_code = output.status.code();
     let elapsed = storage::format_duration_es(started.elapsed().as_secs());
 
     if let Some(threat_name) = detected_threat {
@@ -1045,6 +1105,13 @@ pub async fn run_eicar_verification(
     }
 
     let _ = delete_eicar_test_file();
+
+    if !matches!(exit_code, Some(0) | Some(1)) {
+        let detail = format_clamscan_error_reason(exit_code, &stderr_lines, None);
+        return Err(format!(
+            "Error ejecutando clamscan en prueba EICAR (código {exit_code:?}): {detail}"
+        ));
+    }
 
     let _ = storage::append_history(
         app,
@@ -1114,5 +1181,17 @@ mod tests {
             hex,
             "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
         );
+    }
+
+    #[test]
+    fn classifies_clamscan_exit_codes_without_false_errors() {
+        assert!(!classify_clamscan_exit(Some(0), 10, 0));
+        assert!(!classify_clamscan_exit(Some(0), 0, 0));
+        assert!(!classify_clamscan_exit(Some(1), 0, 1));
+        assert!(!classify_clamscan_exit(Some(1), 5, 1));
+        assert!(!classify_clamscan_exit(Some(1), 0, 0));
+        assert!(!classify_clamscan_exit(Some(2), 4, 0));
+        assert!(classify_clamscan_exit(Some(2), 0, 0));
+        assert!(classify_clamscan_exit(None, 0, 0));
     }
 }

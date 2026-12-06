@@ -126,6 +126,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_branding,
+            commands::exit_app,
             commands::get_settings,
             commands::save_settings,
             commands::set_usb_shield,

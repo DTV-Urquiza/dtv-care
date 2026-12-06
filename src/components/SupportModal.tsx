@@ -5,12 +5,12 @@ import {
   ExternalLink,
   FileText,
   Globe,
-  Headphones,
   MapPin,
   MessageCircle,
   RefreshCw,
   X,
 } from "lucide-react";
+import logoUrl from "../assets/logo.png";
 import { BRANDING } from "../config/branding";
 import {
   buildWhatsAppUrl,
@@ -89,10 +89,12 @@ export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-              <Headphones className="h-5 w-5" />
-            </div>
+          <div className="flex items-center gap-3.5">
+            <img
+              src={logoUrl}
+              alt={BRANDING.company}
+              className="h-12 w-12 shrink-0 rounded-xl border border-slate-200/80 bg-white object-contain p-0.5 shadow-sm dark:border-slate-700"
+            />
             <div>
               <h2
                 id="support-modal-title"

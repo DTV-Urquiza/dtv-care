@@ -133,6 +133,12 @@ pub fn get_branding() -> BrandingInfo {
     branding::get_branding()
 }
 
+/// Cierra la aplicación limpiamente (usado por el botón «Salir» del acuerdo de licencia).
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
+}
+
 /// Carga las preferencias persistentes desde `settings.json`.
 #[tauri::command]
 pub fn get_settings(app: AppHandle) -> Result<AppSettings, String> {

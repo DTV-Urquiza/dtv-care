@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, Moon, ScanSearch, Sun, Usb, X } from "lucide-react";
+import { EulaModal } from "./components/EulaModal";
 import { Sidebar } from "./components/Sidebar";
 import { SupportModal } from "./components/SupportModal";
 import { BRANDING } from "./config/branding";
@@ -23,6 +24,7 @@ import {
   checkDependencies,
   deleteQuarantineItem,
   executeCleanup,
+  exitApp,
   formatCurrentTimestamp,
   getHistory,
   getSettings,
@@ -122,10 +124,31 @@ function loadInitialSettings(): AppSettings {
       theme,
       usbShield: parsed.usbShield ?? true,
       minimizeToTray: parsed.minimizeToTray ?? true,
+      eulaAccepted: parsed.eulaAccepted ?? false,
+      eulaVersion: parsed.eulaVersion ?? BRANDING.version,
+      eulaAcceptedAt: parsed.eulaAcceptedAt ?? null,
     };
   } catch {
-    return { theme: "dark", usbShield: true, minimizeToTray: true };
+    return {
+      theme: "dark",
+      usbShield: true,
+      minimizeToTray: true,
+      eulaAccepted: false,
+      eulaVersion: BRANDING.version,
+      eulaAcceptedAt: null,
+    };
   }
+}
+
+function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
+  return {
+    theme: raw.theme === "light" ? "light" : "dark",
+    usbShield: raw.usbShield ?? true,
+    minimizeToTray: raw.minimizeToTray ?? true,
+    eulaAccepted: raw.eulaAccepted ?? false,
+    eulaVersion: raw.eulaVersion || BRANDING.version,
+    eulaAcceptedAt: raw.eulaAcceptedAt ?? null,
+  };
 }
 
 function appendLimitedLogs(prev: string[], incoming: string[]): string[] {
@@ -161,6 +184,11 @@ function buildSecurityFromReport(
     headline = "Base de firmas pendiente";
     description =
       "Pulsa «Actualizar firmas» en la pestaña Antivirus para descargar la base de amenazas ClamAV.";
+  } else if (report.usingSystemFallback) {
+    level = "emerald";
+    headline = "Protección activa (respaldo del sistema)";
+    description =
+      "Escáner operativo desde el minuto 1 usando /var/lib/clamav mientras sincronizas tu copia local.";
   }
 
   return {
@@ -169,6 +197,7 @@ function buildSecurityFromReport(
     description,
     signaturesUpdatedAt: report.signaturesUpdatedAt,
     signaturesVersion: report.signaturesVersion,
+    usingSystemFallback: Boolean(report.usingSystemFallback),
     lastScanAt: lastScanEntry ? lastScanEntry.date : "Sin análisis aún",
     threatsBlockedCount: quarantineCount,
   };
@@ -180,7 +209,10 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>("inicio");
   const [supportOpen, setSupportOpen] = useState(false);
+  const [eulaReviewOpen, setEulaReviewOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
+  const [settingsLoaded, setSettingsLoaded] = useState(!inTauri);
+  const [lastDepsReport, setLastDepsReport] = useState<DependenciesReport | null>(null);
 
   const [security, setSecurity] = useState<SecurityOverview>(() =>
     inTauri
@@ -284,6 +316,7 @@ export function App() {
   const updateTimerRef = useRef<number | null>(null);
   const oneClickHandlerRef = useRef<() => void>(() => {});
   const autoInitialFreshclamTriggeredRef = useRef(false);
+  const releaseCheckedRef = useRef(false);
 
   const historyRef = useRef(history);
   historyRef.current = history;
@@ -305,6 +338,7 @@ export function App() {
       if (report.platform) {
         setPlatform(report.platform);
       }
+      setLastDepsReport(report);
       setDependencies(report.dependencies);
       setSecurity(buildSecurityFromReport(report, entries, qCount));
     },
@@ -401,13 +435,9 @@ export function App() {
       if (disposed) return;
 
       if (settingsRes.status === "fulfilled") {
-        const loaded = settingsRes.value;
-        setSettings({
-          theme: loaded.theme === "light" ? "light" : "dark",
-          usbShield: loaded.usbShield,
-          minimizeToTray: loaded.minimizeToTray,
-        });
+        setSettings(normalizeSettings(settingsRes.value));
       }
+      setSettingsLoaded(true);
 
       const loadedQuarantine =
         quarantineRes.status === "fulfilled" ? quarantineRes.value : [];
@@ -427,22 +457,6 @@ export function App() {
           loadedHistory,
           loadedQuarantine.length
         );
-
-        const hasClamscan = depsRes.value.dependencies.some(
-          (d) => d.id === "clamscan" && d.installed
-        );
-        const hasFreshclam = depsRes.value.dependencies.some(
-          (d) => d.id === "freshclam" && d.installed
-        );
-        if (
-          hasClamscan &&
-          hasFreshclam &&
-          !depsRes.value.signaturesAvailable &&
-          !autoInitialFreshclamTriggeredRef.current
-        ) {
-          autoInitialFreshclamTriggeredRef.current = true;
-          void runInitialSignaturesSetup();
-        }
       }
 
       if (metricsRes.status === "fulfilled") {
@@ -468,13 +482,6 @@ export function App() {
         setDoctorLogs((prev) => appendLimitedLogs(prev, rep.rawLogs));
       }
       setAppsLoading(false);
-
-      // Comprobación silenciosa de nueva versión en GitHub Releases
-      checkAppRelease()
-        .then((rel) => {
-          if (!disposed) setAppRelease(rel);
-        })
-        .catch(() => {});
     };
 
     const metricsInterval = window.setInterval(() => {
@@ -578,6 +585,7 @@ export function App() {
             signaturesVersion: ev.signaturesVersion ?? prev.signaturesVersion,
             signaturesUpdatedAt:
               ev.signaturesUpdatedAt ?? prev.signaturesUpdatedAt,
+            usingSystemFallback: false,
           }));
           void getHistory()
             .then((entries) => {
@@ -651,7 +659,42 @@ export function App() {
         unlisten();
       }
     };
-  }, [inTauri, applyDependenciesReport, runInitialSignaturesSetup, showToast]);
+  }, [inTauri, applyDependenciesReport, showToast]);
+
+  // Solo realiza conexiones externas iniciales (freshclam / GitHub) una vez aceptado el EULA
+  useEffect(() => {
+    if (!inTauri || !settingsLoaded || !settings.eulaAccepted) return;
+
+    if (!releaseCheckedRef.current) {
+      releaseCheckedRef.current = true;
+      checkAppRelease()
+        .then((rel) => setAppRelease(rel))
+        .catch(() => {});
+    }
+
+    if (!lastDepsReport || autoInitialFreshclamTriggeredRef.current) return;
+
+    const hasClamscan = lastDepsReport.dependencies.some(
+      (d) => d.id === "clamscan" && d.installed
+    );
+    const hasFreshclam = lastDepsReport.dependencies.some(
+      (d) => d.id === "freshclam" && d.installed
+    );
+    const needsLocalSignatures =
+      lastDepsReport.localSignaturesAvailable === false ||
+      !lastDepsReport.signaturesAvailable;
+
+    if (hasClamscan && hasFreshclam && needsLocalSignatures) {
+      autoInitialFreshclamTriggeredRef.current = true;
+      void runInitialSignaturesSetup();
+    }
+  }, [
+    inTauri,
+    settingsLoaded,
+    settings.eulaAccepted,
+    lastDepsReport,
+    runInitialSignaturesSetup,
+  ]);
 
   const pushHistory = async (entry: Omit<HistoryEntry, "id" | "date">) => {
     if (inTauri) {
@@ -713,11 +756,7 @@ export function App() {
     if (inTauri) {
       void setUsbShield(nextEnabled)
         .then((saved) => {
-          setSettings({
-            theme: saved.theme === "light" ? "light" : "dark",
-            usbShield: saved.usbShield,
-            minimizeToTray: saved.minimizeToTray,
-          });
+          setSettings(normalizeSettings(saved));
           showToast(`Escudo USB ${nextEnabled ? "activado" : "desactivado"}.`);
         })
         .catch((err) => {
@@ -740,6 +779,21 @@ export function App() {
         ? "DTV Care permanecerá en la bandeja al cerrar."
         : "La aplicación se cerrará por completo al salir."
     );
+  };
+
+  const handleAcceptEula = async () => {
+    const nextSettings: AppSettings = {
+      ...settings,
+      eulaAccepted: true,
+      eulaVersion: BRANDING.version,
+      eulaAcceptedAt: formatCurrentTimestamp(),
+    };
+    await persistSettingsUpdate(nextSettings);
+    showToast("Licencia y Política de Privacidad aceptadas.");
+  };
+
+  const handleExitFromEula = async () => {
+    await exitApp();
   };
 
   const handleRunOneClickCheck = useCallback(async () => {
@@ -920,7 +974,8 @@ export function App() {
         if (
           hasClamscan &&
           hasFreshclam &&
-          !res.report.signaturesAvailable &&
+          settings.eulaAccepted &&
+          (res.report.localSignaturesAvailable === false || !res.report.signaturesAvailable) &&
           !autoInitialFreshclamTriggeredRef.current
         ) {
           autoInitialFreshclamTriggeredRef.current = true;
@@ -1176,6 +1231,13 @@ export function App() {
     setScanState((prev) => ({
       ...prev,
       customPaths: prev.customPaths.filter((p) => p !== pathToRemove),
+    }));
+  };
+
+  const handleClearCustomPaths = () => {
+    setScanState((prev) => ({
+      ...prev,
+      customPaths: [],
     }));
   };
 
@@ -1657,6 +1719,7 @@ export function App() {
   };
 
   const currentHeader = TAB_HEADER[activeTab];
+  const showOnboardingEula = settingsLoaded && !settings.eulaAccepted;
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -1666,6 +1729,7 @@ export function App() {
         quarantineCount={quarantine.length}
         smartAlertLevel={worstSmartLevel}
         onOpenSupport={() => setSupportOpen(true)}
+        onOpenPrivacy={() => setEulaReviewOpen(true)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1794,6 +1858,7 @@ export function App() {
                 onRunOneClickCheck={handleRunOneClickCheck}
                 onRecheckDependencies={handleRecheckDependencies}
                 onInstallMissingDependencies={handleInstallMissingDependencies}
+                onUpdateSignatures={handleUpdateSignatures}
                 onRetryInitialSetup={() => void runInitialSignaturesSetup()}
                 onNavigate={setActiveTab}
               />
@@ -1809,6 +1874,7 @@ export function App() {
                 onUpdateSignatures={handleUpdateSignatures}
                 onAddCustomPaths={handleAddCustomPaths}
                 onRemoveCustomPath={handleRemoveCustomPath}
+                onClearCustomPaths={handleClearCustomPaths}
               />
             )}
 
@@ -1853,11 +1919,22 @@ export function App() {
                 onToggleMinimizeToTray={handleToggleMinimizeToTray}
                 onCheckAppRelease={handleCheckAppRelease}
                 onRunEicarTest={handleRunEicarTest}
+                onOpenEulaReview={() => setEulaReviewOpen(true)}
               />
             )}
           </div>
         </main>
       </div>
+
+      <EulaModal
+        open={showOnboardingEula || eulaReviewOpen}
+        mode={showOnboardingEula ? "onboarding" : "review"}
+        acceptedAt={settings.eulaAcceptedAt}
+        eulaVersion={settings.eulaVersion || BRANDING.version}
+        onAccept={handleAcceptEula}
+        onExit={handleExitFromEula}
+        onClose={() => setEulaReviewOpen(false)}
+      />
 
       <SupportModal
         open={supportOpen}

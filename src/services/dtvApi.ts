@@ -70,6 +70,15 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   return tauriInvoke<AppSettings>("save_settings", { settings });
 }
 
+/** Cierra la aplicación limpiamente desde el backend Tauri. */
+export async function exitApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("exit_app");
+    return;
+  }
+  window.close();
+}
+
 /** Activa o desactiva el Escudo USB en segundo plano. */
 export async function setUsbShield(enabled: boolean): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("set_usb_shield", { enabled });

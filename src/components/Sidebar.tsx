@@ -4,11 +4,12 @@ import {
   Headphones,
   History,
   Home,
+  Lock,
   ScanSearch,
   Settings,
   Stethoscope,
 } from "lucide-react";
-import logoUrl from "../../assets/logo.svg";
+import logoUrl from "../assets/logo.png";
 import { BRANDING } from "../config/branding";
 import type { HealthLevel, NavTab } from "../types";
 
@@ -18,6 +19,7 @@ interface SidebarProps {
   quarantineCount: number;
   smartAlertLevel: HealthLevel;
   onOpenSupport: () => void;
+  onOpenPrivacy: () => void;
 }
 
 interface NavItem {
@@ -35,22 +37,23 @@ const NAV_ITEMS: NavItem[] = [
   { id: "ajustes", label: "Ajustes", icon: Settings },
 ];
 
-/** Sidebar fijo lateral con logo corporativo, pestañas y botón de soporte técnico. */
+/** Sidebar fijo lateral con logo corporativo, pestañas, insignia local y botón de soporte técnico. */
 export function Sidebar({
   activeTab,
   onSelectTab,
   quarantineCount,
   smartAlertLevel,
   onOpenSupport,
+  onOpenPrivacy,
 }: SidebarProps) {
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800/80 dark:bg-slate-900/95">
+    <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200/90 bg-white dark:border-slate-800/80 dark:bg-slate-900/95">
       {/* Cabecera de marca desde branding.ts */}
-      <div className="flex items-center gap-3 border-b border-slate-200 px-4 py-4 dark:border-slate-800/80">
+      <div className="flex items-center gap-3 border-b border-slate-200/90 px-4 py-4 dark:border-slate-800/80">
         <img
           src={logoUrl}
-          alt={BRANDING.appName}
-          className="h-11 w-11 shrink-0 rounded-xl shadow-sm"
+          alt={BRANDING.company}
+          className="h-11 w-11 shrink-0 rounded-xl border border-slate-200/80 bg-white object-contain p-0.5 shadow-sm dark:border-slate-700/70"
         />
         <div className="min-w-0">
           <h1 className="truncate text-base font-bold tracking-tight text-slate-900 dark:text-white">
@@ -74,8 +77,8 @@ export function Sidebar({
               onClick={() => onSelectTab(item.id)}
               className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
                 isActive
-                  ? "bg-emerald-500/15 text-emerald-700 shadow-xs ring-1 ring-emerald-500/30 dark:text-emerald-300"
-                  : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/70 dark:hover:text-white"
+                  ? "bg-emerald-500/15 text-emerald-700 shadow-xs ring-1 ring-emerald-500/35 dark:bg-emerald-500/18 dark:text-emerald-300"
+                  : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/75 dark:hover:text-white"
               }`}
             >
               <span className="flex items-center gap-3">
@@ -108,8 +111,18 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Pie del sidebar con botón destacado de Soporte DTV Urquiza */}
-      <div className="border-t border-slate-200 p-3 dark:border-slate-800/80">
+      {/* Pie del sidebar con insignia de privacidad local y botón destacado de Soporte DTV Urquiza */}
+      <div className="space-y-2.5 border-t border-slate-200/90 p-3 dark:border-slate-800/80">
+        <button
+          type="button"
+          onClick={onOpenPrivacy}
+          title="Ver compromiso de privacidad local y licencia GNU GPLv3"
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-2 text-[11px] font-semibold text-emerald-700 transition hover:border-emerald-500/45 hover:bg-emerald-500/14 dark:bg-emerald-500/10 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
+        >
+          <Lock className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">100 % Privado · Procesado en local</span>
+        </button>
+
         <button
           type="button"
           onClick={onOpenSupport}
@@ -119,7 +132,7 @@ export function Sidebar({
           <span>Soporte DTV Urquiza</span>
         </button>
 
-        <div className="mt-2.5 flex items-center justify-between px-1 text-[11px] text-slate-400 dark:text-slate-500">
+        <div className="flex items-center justify-between px-1 text-[11px] text-slate-400 dark:text-slate-500">
           <span className="truncate">{BRANDING.company}</span>
           <span>v{BRANDING.version}</span>
         </div>

@@ -31,6 +31,8 @@ export interface DependencyStatus {
 export interface DependenciesReport {
   dependencies: DependencyStatus[];
   signaturesAvailable: boolean;
+  localSignaturesAvailable?: boolean;
+  usingSystemFallback?: boolean;
   signaturesVersion: string;
   signaturesUpdatedAt: string;
   databaseDir: string;
@@ -101,6 +103,7 @@ export interface SecurityOverview {
   description: string;
   signaturesUpdatedAt: string;
   signaturesVersion: string;
+  usingSystemFallback?: boolean;
   lastScanAt: string;
   threatsBlockedCount: number;
 }
@@ -346,4 +349,7 @@ export interface AppSettings {
   theme: ThemeMode;
   usbShield: boolean;
   minimizeToTray: boolean;
+  eulaAccepted: boolean;
+  eulaVersion: string;
+  eulaAcceptedAt: string | null;
 }

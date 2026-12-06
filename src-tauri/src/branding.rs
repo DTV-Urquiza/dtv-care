@@ -5,7 +5,7 @@ use serde::Serialize;
 
 pub const APP_NAME: &str = "DTV Care";
 pub const APP_SUBTITLE: &str = "Antivirus y Mantenimiento Inteligente";
-pub const APP_VERSION: &str = "1.0.1";
+pub const APP_VERSION: &str = "1.1.0";
 pub const APP_IDENTIFIER: &str = "com.dtvurquiza.dtvcare";
 pub const COMPANY_NAME: &str = "DTV Urquiza S.L.";
 pub const AUTHOR: &str = "José Guerrero — DTV Urquiza S.L.";
