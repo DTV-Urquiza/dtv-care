@@ -5,21 +5,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 use serde::Serialize;
-use sysinfo::Disks;
+use sysinfo::{DiskRefreshKind, Disks};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::storage;
 
 const EVENT_USB_DETECTED: &str = "usb-detected";
-const POLL_INTERVAL_SECS: u64 = 3;
+const POLL_INTERVAL_SECS: u64 = 5;
 
 /// Estado compartido para activar o pausar el Escudo USB desde Ajustes.
 pub struct UsbMonitorState {
     /// Bandera atómica que controla si se notifican nuevas unidades extraíbles.
     pub enabled: Arc<AtomicBool>,
+    /// Despierta la tarea en segundo plano cuando el escudo vuelve a activarse.
+    pub notify: Arc<Notify>,
 }
 
 impl UsbMonitorState {
@@ -27,12 +30,16 @@ impl UsbMonitorState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled: Arc::new(AtomicBool::new(enabled)),
+            notify: Arc::new(Notify::new()),
         }
     }
 
     /// Actualiza en tiempo real si el Escudo USB está activo.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
+        if enabled {
+            self.notify.notify_one();
+        }
     }
 }
 
@@ -74,65 +81,53 @@ fn collect_removable_mounts(disks: &Disks) -> HashSet<PathBuf> {
         .collect()
 }
 
-/// Inicia la tarea Tokio en segundo plano que vigila `sysinfo::Disks` cada 3 segundos.
-pub fn start_usb_monitor(app: AppHandle, enabled: Arc<AtomicBool>) {
+/// Inicia la tarea Tokio en segundo plano que vigila `sysinfo::Disks` cada 5 segundos, durmiendo por completo si el Escudo USB está desactivado.
+pub fn start_usb_monitor(app: AppHandle, enabled: Arc<AtomicBool>, notify: Arc<Notify>) {
     tauri::async_runtime::spawn(async move {
-        let mut disks_opt = Disks::new_with_refreshed_list().ok();
-        let mut known_mounts: HashSet<PathBuf> = disks_opt
-            .as_ref()
-            .map(collect_removable_mounts)
-            .unwrap_or_default();
-
         loop {
-            tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
-
-            match disks_opt.as_mut() {
-                Some(disks) => disks.refresh(true),
-                None => {
-                    disks_opt = Disks::new_with_refreshed_list().ok();
-                }
+            // Escudo desactivado: dormir sin polling ni refrescos hasta que Ajustes lo active.
+            if !enabled.load(Ordering::SeqCst) {
+                notify.notified().await;
+                continue;
             }
 
-            let Some(disks) = disks_opt.as_ref() else {
+            // Línea base fresca al (re)activar: las unidades ya conectadas no generan alertas.
+            let Ok(mut disks) = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing())
+            else {
+                tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
                 continue;
             };
+            let mut known_mounts = collect_removable_mounts(&disks);
 
-            let current_mounts = collect_removable_mounts(disks);
+            while enabled.load(Ordering::SeqCst) {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)) => {}
+                    _ = notify.notified() => {}
+                }
+                if !enabled.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Solo la lista de discos, sin lecturas pesadas de uso/IO.
+                disks.refresh_specifics(true, DiskRefreshKind::nothing());
+                let current_mounts = collect_removable_mounts(&disks);
 
-            if enabled.load(Ordering::Relaxed) {
                 for disk in disks.iter() {
                     let mount = disk.mount_point();
-                    if !is_valid_removable_mount(mount, disk.is_removable()) {
+                    if !is_valid_removable_mount(mount, disk.is_removable()) || known_mounts.contains(mount) {
                         continue;
                     }
-                    if known_mounts.contains(mount) {
-                        continue;
-                    }
-
                     let mount_str = mount.to_string_lossy().to_string();
                     let raw_name = disk.name().to_string_lossy().trim().to_string();
-                    let label = if raw_name.is_empty() {
-                        mount_str.clone()
-                    } else {
-                        raw_name
-                    };
+                    let label = if raw_name.is_empty() { mount_str.clone() } else { raw_name };
                     let fs_name = disk.file_system().to_string_lossy().trim().to_string();
-                    let total_gb =
-                        ((disk.total_space() as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round()
-                            / 10.0;
-
+                    let total_gb = ((disk.total_space() as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
                     let payload = UsbDetectedEvent {
                         name: label.clone(),
                         mount_point: mount_str.clone(),
-                        file_system: if fs_name.is_empty() {
-                            "Desconocido".to_string()
-                        } else {
-                            fs_name
-                        },
+                        file_system: if fs_name.is_empty() { "Desconocido".to_string() } else { fs_name },
                         total_gb,
                         detected_at: storage::format_timestamp_es(),
                     };
-
                     let _ = app
                         .notification()
                         .builder()
@@ -141,12 +136,10 @@ pub fn start_usb_monitor(app: AppHandle, enabled: Arc<AtomicBool>) {
                             "Se ha conectado '{label}' ({mount_str}). Pulsa en la app para ejecutar un análisis rápido."
                         ))
                         .show();
-
                     let _ = app.emit(EVENT_USB_DETECTED, payload);
                 }
+                known_mounts = current_mounts;
             }
-
-            known_mounts = current_mounts;
         }
     });
 }

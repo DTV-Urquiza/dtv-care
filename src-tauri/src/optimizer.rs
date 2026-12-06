@@ -1172,13 +1172,28 @@ pub fn parse_winget_upgrade_output(raw: &str) -> Vec<UpdatableApp> {
 
                     let id_clean = id.trim().to_string();
                     let latest_clean = latest_ver.trim().to_string();
-                    let current_clean = match current_ver.trim() {
-                        "" | "Unknown" | "Desconocido" | "<" => "Desconocida".to_string(),
-                        other => other.to_string(),
+                    let current_clean = current_ver.trim().to_string();
+                    let is_unknown = |v: &str| {
+                        v.is_empty()
+                            || v == "<"
+                            || v.eq_ignore_ascii_case("unknown")
+                            || v.eq_ignore_ascii_case("desconocido")
+                            || v.eq_ignore_ascii_case("desconocida")
                     };
+                    let has_digit = |v: &str| v.chars().any(|c| c.is_ascii_digit());
+                    let valid_id = !id_clean.is_empty()
+                        && !id_clean.chars().any(char::is_whitespace)
+                        && id_clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '~'));
+                    let valid_versions = !is_unknown(&current_clean)
+                        && !is_unknown(&latest_clean)
+                        && has_digit(&current_clean)
+                        && has_digit(&latest_clean)
+                        && !current_clean.contains(char::is_whitespace)
+                        && !latest_clean.contains(char::is_whitespace)
+                        && current_clean != latest_clean;
 
-                    if !id_clean.is_empty()
-                        && !latest_clean.is_empty()
+                    if valid_id
+                        && valid_versions
                         && seen_ids.insert(id_clean.clone())
                     {
                         apps.push(UpdatableApp {
@@ -1208,42 +1223,49 @@ pub fn parse_winget_upgrade_output(raw: &str) -> Vec<UpdatableApp> {
     apps
 }
 
-/// Parsea líneas de `apt list --upgradable`.
+/// Parsea `apt list --upgradable` (LC_ALL=C): solo líneas con `[upgradable from:`.
 pub fn parse_apt_upgradable_output(raw: &str) -> Vec<UpdatableApp> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Listing")
-            || trimmed.starts_with("Listando")
-            || trimmed.starts_with("WARNING:")
+        let Some(marker) = trimmed.find("[upgradable from:") else {
+            continue;
+        };
+        let head = trimmed[..marker].trim();
+        let Some((pkg_name, rest)) = head.split_once('/') else {
+            continue;
+        };
+        let pkg_name = pkg_name.trim();
+        let valid_name = !pkg_name.is_empty()
+            && pkg_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | ':'));
+        if !valid_name {
+            continue;
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let Some(latest_version) = tokens.get(1).copied() else {
+            continue;
+        };
+        let current_version = trimmed[marker + "[upgradable from:".len()..]
+            .trim()
+            .trim_end_matches(']')
+            .trim();
+        if current_version.is_empty()
+            || !latest_version.chars().any(|c| c.is_ascii_digit())
+            || !seen.insert(pkg_name.to_string())
         {
             continue;
         }
-        let Some((pkg_part, rest)) = trimmed.split_once('/') else {
-            continue;
-        };
-        let pkg_name = pkg_part.trim();
-        if pkg_name.is_empty() || !seen.insert(pkg_name.to_string()) {
-            continue;
-        }
-
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let latest_version = tokens.get(1).copied().unwrap_or("Nueva").to_string();
-        let current_version = trimmed
-            .rsplit_once(':')
-            .map(|(_, right)| right.trim().trim_end_matches(']').to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "Instalada".to_string());
 
         apps.push(UpdatableApp {
             id: pkg_name.to_string(),
             name: pkg_name.to_string(),
             publisher: "Repositorio APT".to_string(),
-            current_version,
-            latest_version,
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
             source: "apt".to_string(),
             status: "pending".to_string(),
             error_message: None,
@@ -1253,18 +1275,36 @@ pub fn parse_apt_upgradable_output(raw: &str) -> Vec<UpdatableApp> {
     apps
 }
 
-/// Parsea líneas de `dnf check-update --quiet`.
+const DNF_ARCHES: [&str; 5] = ["x86_64", "noarch", "i686", "aarch64", "src"];
+
+fn is_dnf_header_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [
+        "obsoleting",
+        "security",
+        "updating",
+        "last",
+        "repositories",
+        "repositorios",
+        "actualizando",
+        "metadata",
+        "extra",
+        "available",
+        "upgrades",
+    ]
+    .iter()
+    .any(|h| lower.starts_with(h))
+}
+
+/// Parsea `dnf check-update` / `dnf5 check-update` (LC_ALL=C). Acepta solo
+/// líneas de exactamente 3 columnas `<paquete>.<arch> <versión> <repo>`.
 pub fn parse_dnf_check_update_output(raw: &str) -> Vec<UpdatableApp> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
-    for line in raw.lines() {
+    for line in strip_ansi_codes(raw).lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Last metadata")
-            || trimmed.starts_with("Updating and loading")
-            || trimmed.starts_with("Security:")
-        {
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with("Obsoleting Packages") {
@@ -1272,28 +1312,41 @@ pub fn parse_dnf_check_update_output(raw: &str) -> Vec<UpdatableApp> {
         }
 
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 3 {
+        if cols.len() != 3 {
             continue;
         }
-        if !cols[0].contains('.') || cols[0].ends_with(':') {
+        let (pkg_full, version, repo) = (cols[0], cols[1], cols[2]);
+        if is_dnf_header_word(pkg_full) || is_dnf_header_word(version) {
             continue;
         }
-
-        let pkg_full = cols[0];
-        let pkg_name = pkg_full
-            .rsplit_once('.')
-            .map(|(n, _)| n)
-            .unwrap_or(pkg_full);
-        if pkg_name.is_empty() || !seen.insert(pkg_name.to_string()) {
+        let Some((pkg_name, arch)) = pkg_full.rsplit_once('.') else {
+            continue;
+        };
+        let valid_name = !pkg_name.is_empty()
+            && pkg_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'));
+        let valid_repo = !repo.is_empty()
+            && !repo.ends_with(':')
+            && !repo.contains('%')
+            && repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '@'));
+        if !valid_name
+            || !DNF_ARCHES.contains(&arch)
+            || !version.chars().any(|c| c.is_ascii_digit())
+            || !valid_repo
+            || !seen.insert(pkg_name.to_string())
+        {
             continue;
         }
 
         apps.push(UpdatableApp {
             id: pkg_name.to_string(),
             name: pkg_name.to_string(),
-            publisher: format!("DNF ({})", cols[2]),
+            publisher: format!("DNF ({repo})"),
             current_version: "Instalada".to_string(),
-            latest_version: cols[1].to_string(),
+            latest_version: version.to_string(),
             source: "dnf".to_string(),
             status: "pending".to_string(),
             error_message: None,
@@ -1303,7 +1356,7 @@ pub fn parse_dnf_check_update_output(raw: &str) -> Vec<UpdatableApp> {
     apps
 }
 
-/// Parsea líneas tabuladas de `flatpak remote-ls --updates --columns=application,name,version`.
+/// Parsea `flatpak remote-ls --updates --columns=application,version,name` (tabuladores exactos).
 pub fn parse_flatpak_updates_output(
     raw: &str,
     installed_versions: &HashMap<String, String>,
@@ -1312,36 +1365,34 @@ pub fn parse_flatpak_updates_output(
     let mut seen = HashSet::new();
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+        if cols.len() != 3 {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
         let app_id = cols[0].trim();
-        if app_id.is_empty() || !seen.insert(app_id.to_string()) {
+        let latest_version = cols[1].trim();
+        let name = cols[2].trim();
+        let valid_id = app_id.contains('.')
+            && app_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !valid_id || !seen.insert(app_id.to_string()) {
             continue;
         }
-
-        let name = cols
-            .get(1)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(app_id)
-            .to_string();
-        let latest_version = cols
-            .get(2)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Nueva")
-            .to_string();
+        let latest_version = if latest_version.is_empty() {
+            "Nueva".to_string()
+        } else {
+            latest_version.to_string()
+        };
         let current_version = installed_versions
             .get(app_id)
+            .filter(|v| !v.is_empty())
             .cloned()
             .unwrap_or_else(|| "Instalada".to_string());
 
         apps.push(UpdatableApp {
             id: app_id.to_string(),
-            name,
+            name: if name.is_empty() { app_id.to_string() } else { name.to_string() },
             publisher: "Flathub / Flatpak".to_string(),
             current_version,
             latest_version,
@@ -1419,13 +1470,12 @@ pub async fn list_upgradable_apps(app: &AppHandle) -> Result<AppsScanReport, Str
         };
 
         logs.push(format!(
-            "[winget] {} upgrade --include-unknown",
+            "[winget] {} upgrade",
             winget_path.display()
         ));
         let mut cmd = updater::new_tokio_command(&winget_path);
         cmd.args([
             "upgrade",
-            "--include-unknown",
             "--accept-source-agreements",
             "--disable-interactivity",
         ])
@@ -1490,11 +1540,15 @@ pub async fn list_upgradable_apps(app: &AppHandle) -> Result<AppsScanReport, Str
             }
         }
 
-        if let Some(dnf_path) = updater::resolve_binary(app, "dnf") {
+        if let Some(dnf_path) = updater::resolve_binary(app, "dnf5").or_else(|| updater::resolve_binary(app, "dnf")) {
             managers.push("dnf".to_string());
-            logs.push(format!("[dnf] {} check-update --quiet", dnf_path.display()));
+            let dnf_is_v5 = dnf_path
+                .file_name()
+                .map(|n| n.to_string_lossy().contains("dnf5"))
+                .unwrap_or(false);
+            logs.push(format!("[dnf] {} check-update", dnf_path.display()));
             let mut cmd = updater::new_tokio_command(&dnf_path);
-            cmd.args(["check-update", "--quiet"])
+            cmd.args(if dnf_is_v5 { ["check-update", "-q"] } else { ["check-update", "--quiet"] })
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1547,7 +1601,7 @@ pub async fn list_upgradable_apps(app: &AppHandle) -> Result<AppsScanReport, Str
             cmd.args([
                 "remote-ls",
                 "--updates",
-                "--columns=application,name,version",
+                "--columns=application,version,name",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1948,50 +2002,75 @@ mod tests {
 -----------------------------------------------------------------------------\r
 7-Zip 24.08         7zip.7zip              24.08      24.09      winget\r
 Mozilla Firefox     Mozilla.Firefox        Desconocido 134.0.1   winget\r
-2 actualizaciones disponibles.\r";
-
+Igual               Foo.Same               1.0        1.0        winget\r
+2 actualizaciones disponibles.\r
+Se requiere destino explícito para actualizar estos paquetes.\r";
         let parsed_es = parse_winget_upgrade_output(es_output);
-        assert_eq!(parsed_es.len(), 2);
+        assert_eq!(parsed_es.len(), 1);
         assert_eq!(parsed_es[0].id, "7zip.7zip");
         assert_eq!(parsed_es[0].current_version, "24.08");
         assert_eq!(parsed_es[0].latest_version, "24.09");
-        assert_eq!(parsed_es[1].id, "Mozilla.Firefox");
-        assert_eq!(parsed_es[1].current_version, "Desconocida");
-        assert_eq!(parsed_es[1].latest_version, "134.0.1");
 
         let en_output = "\
 Name               Id                     Version   Available  Source\n\
 ---------------------------------------------------------------------\n\
 VLC media player   VideoLAN.VLC           3.0.20    3.0.21     winget\n\
+Odd Tool           Odd.Tool               Unknown   9.9        winget\n\
 1 upgrades available.\n";
         let parsed_en = parse_winget_upgrade_output(en_output);
         assert_eq!(parsed_en.len(), 1);
         assert_eq!(parsed_en[0].id, "VideoLAN.VLC");
         assert_eq!(parsed_en[0].latest_version, "3.0.21");
+
+        assert!(parse_winget_upgrade_output("Cargando orígenes...\n2 actualizaciones disponibles.").is_empty());
     }
 
     #[test]
-    fn parses_linux_package_managers_outputs() {
-        let apt_raw = "Listing...\nfirefox/noble-updates 134.0.1 amd64 [upgradable from: 133.0.3]\n";
-        let apt = parse_apt_upgradable_output(apt_raw);
+    fn apt_only_accepts_upgradable_lines() {
+        let raw = "Listing... Done\nWARNING: apt does not have a stable CLI interface.\nfirefox/noble-updates 134.0.1 amd64 [upgradable from: 133.0.3]\nN: There is 1 additional version.\nfoo bar baz/qux\n";
+        let apt = parse_apt_upgradable_output(raw);
         assert_eq!(apt.len(), 1);
         assert_eq!(apt[0].id, "firefox");
         assert_eq!(apt[0].current_version, "133.0.3");
         assert_eq!(apt[0].latest_version, "134.0.1");
-        assert_eq!(apt[0].source, "apt");
+        assert!(parse_apt_upgradable_output("Listando... Hecho\n").is_empty());
+    }
 
-        let dnf_raw = "\nmesa-vulkan-drivers.x86_64    25.1.2-1.fc45    updates\nObsoleting Packages\nold-pkg.x86_64 1.0 updates\n";
-        let dnf = parse_dnf_check_update_output(dnf_raw);
-        assert_eq!(dnf.len(), 1);
-        assert_eq!(dnf[0].id, "mesa-vulkan-drivers");
+    #[test]
+    fn dnf5_spanish_noise_is_never_listed_as_updates() {
+        let raw = "\x1b[1mActualizando y cargando repositorios:\x1b[0m\n \
+fedora 100% | 34.0 MiB/s | 20.5 MiB | 00m01s\n \
+updates 100% | 12.1 MiB/s | 4.2 MiB | 00m00s\n\
+Repositorios cargados.\n\
+Last metadata expiration check: 0:12:03 ago on Sat 06 Dec 2026.\n\
+Se cargaron los metadatos del repositorio updates.fedoraproject.org en 00:00:01.\n\
+-----------------------------------\n\
+Security: kernel.x86_64 6.1 updates\n\
+\n\
+mesa-vulkan-drivers.x86_64    25.1.2-1.fc45    updates\n\
+glibc.i686    2.41-3.fc45    updates\n\
+tzdata.noarch    2026b-1.fc45    updates-testing\n\
+Resumen: 3 paquetes\n\
+Obsoleting Packages\n\
+old-pkg.x86_64 1.0 updates\n";
+        let dnf = parse_dnf_check_update_output(raw);
+        let ids: Vec<&str> = dnf.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["mesa-vulkan-drivers", "glibc", "tzdata"]);
         assert_eq!(dnf[0].latest_version, "25.1.2-1.fc45");
         assert_eq!(dnf[0].source, "dnf");
+        // Líneas sueltas con 3 columnas pero sin arquitectura o sin dígitos en la versión
+        assert!(parse_dnf_check_update_output("Repositories loaded.\nfoo.bar baz qux\nfoo.x86_64 latest repo\n").is_empty());
+    }
 
+    #[test]
+    fn flatpak_requires_exact_tab_columns() {
         let mut installed = HashMap::new();
         installed.insert("org.videolan.VLC".to_string(), "3.0.20".to_string());
-        let flatpak_raw = "org.videolan.VLC\tVLC\t3.0.21\n";
-        let flatpak = parse_flatpak_updates_output(flatpak_raw, &installed);
+        let raw = "Looking for updates…\norg.videolan.VLC\t3.0.21\tVLC\nnoise line without tabs\nCargando 50%\t\n";
+        let flatpak = parse_flatpak_updates_output(raw, &installed);
         assert_eq!(flatpak.len(), 1);
+        assert_eq!(flatpak[0].id, "org.videolan.VLC");
+        assert_eq!(flatpak[0].name, "VLC");
         assert_eq!(flatpak[0].current_version, "3.0.20");
         assert_eq!(flatpak[0].latest_version, "3.0.21");
     }

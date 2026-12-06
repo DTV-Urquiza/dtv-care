@@ -21,12 +21,11 @@ import type {
   NavTab,
   OneClickCheckState,
   SecurityOverview,
-  SystemMetrics,
 } from "../types";
+import { useMetrics } from "../state/telemetry";
 
 interface InicioViewProps {
   security: SecurityOverview;
-  metrics: SystemMetrics;
   dependencies: DependencyStatus[];
   usbShield: boolean;
   platform: string;
@@ -71,7 +70,6 @@ const LEVEL_STYLES: Record<
 /** Vista de inicio con hero de estado global, revisión en 1 clic, semáforo doble y dependencias. */
 export function InicioView({
   security,
-  metrics,
   dependencies,
   usbShield,
   platform,
@@ -85,6 +83,7 @@ export function InicioView({
   onRetryInitialSetup,
   onNavigate,
 }: InicioViewProps) {
+  const metrics = useMetrics();
   const [checkingDeps, setCheckingDeps] = useState(false);
 
   const hasMissingDeps = dependencies.some((d) => !d.installed);

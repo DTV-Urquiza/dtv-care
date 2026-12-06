@@ -40,7 +40,6 @@ interface DoctorPcViewProps {
   appsLoading: boolean;
   techLogs: string[];
   onRefreshSmart: () => Promise<void> | void;
-  onRelaunchElevated: () => Promise<void> | void;
   onAnalyzeCleanup: () => Promise<void> | void;
   onToggleCleanupCategory: (id: string) => void;
   onExecuteCleanup: () => Promise<CleanupExecutionReport | null> | CleanupExecutionReport | null;
@@ -67,7 +66,6 @@ export function DoctorPcView({
   appsLoading,
   techLogs,
   onRefreshSmart,
-  onRelaunchElevated,
   onAnalyzeCleanup,
   onToggleCleanupCategory,
   onExecuteCleanup,
@@ -77,7 +75,6 @@ export function DoctorPcView({
   onUpdateAllApps,
 }: DoctorPcViewProps) {
   const [refreshingSmart, setRefreshingSmart] = useState(false);
-  const [relaunching, setRelaunching] = useState(false);
   const [analyzingCleanup, setAnalyzingCleanup] = useState(false);
   const [cleaningNow, setCleaningNow] = useState(false);
   const [lastCleanupResult, setLastCleanupResult] =
@@ -117,15 +114,6 @@ export function DoctorPcView({
       await onRefreshSmart();
     } finally {
       setRefreshingSmart(false);
-    }
-  };
-
-  const handleRelaunchElevated = async () => {
-    setRelaunching(true);
-    try {
-      await onRelaunchElevated();
-    } finally {
-      setRelaunching(false);
     }
   };
 
@@ -203,9 +191,20 @@ export function DoctorPcView({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingSmart ? "animate-spin" : ""}`} />
-            {refreshingSmart ? "Leyendo sensores..." : "Actualizar lectura"}
+            {refreshingSmart
+              ? "Leyendo sensores..."
+              : smartReport
+                ? "Volver a comprobar discos"
+                : "Analizar salud S.M.A.R.T."}
           </button>
         </div>
+
+        {smartReport?.readAt && (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Última lectura: {smartReport.readAt}
+            {smartReport.elevatedRead ? " · con permiso puntual para leer discos" : ""}
+          </p>
+        )}
 
         {/* Aviso claro si faltan permisos o smartctl */}
         {smartReport?.notice && (
@@ -232,23 +231,12 @@ export function DoctorPcView({
               </div>
             </div>
 
-            {smartReport.requiresElevation && (
-              <button
-                type="button"
-                disabled={relaunching}
-                onClick={handleRelaunchElevated}
-                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-amber-500 disabled:opacity-50"
-              >
-                <ShieldAlert className="h-3.5 w-3.5" />
-                {relaunching ? "Relanzando..." : "Relanzar como administrador"}
-              </button>
-            )}
           </div>
         )}
 
         {disks.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-400">
-            Pulsa «Actualizar lectura» para consultar las unidades de almacenamiento del equipo.
+            Pulsa «Analizar salud S.M.A.R.T.» para consultar los discos. Si hacen falta permisos, se pedirá la contraseña una sola vez y solo para leer los discos.
           </div>
         ) : (
           <div className="grid gap-4 lg:grid-cols-2">

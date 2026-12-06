@@ -112,6 +112,7 @@ pub fn run() {
             usb_monitor::start_usb_monitor(
                 handle.clone(),
                 std::sync::Arc::clone(&usb_state.enabled),
+                std::sync::Arc::clone(&usb_state.notify),
             );
             Ok(())
         })
@@ -147,7 +148,7 @@ pub fn run() {
             commands::delete_quarantine_item,
             commands::get_system_metrics,
             commands::get_smart_health,
-            commands::relaunch_elevated,
+            commands::get_cached_smart_report,
             commands::analyze_cleanup,
             commands::execute_cleanup,
             commands::list_upgradable_apps,

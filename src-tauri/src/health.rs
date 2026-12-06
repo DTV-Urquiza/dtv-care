@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sysinfo::{CpuRefreshKind, DiskKind, Disks, RefreshKind, System};
+use sysinfo::{DiskKind, Disks, System};
 use tauri::AppHandle;
 
 use crate::branding;
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
 use crate::updater::{self, DependenciesReport};
+
 
 const SMARTCTL_TIMEOUT_SECS: u64 = 10;
 
@@ -22,6 +23,7 @@ const SMARTCTL_TIMEOUT_SECS: u64 = 10;
 pub struct HealthState {
     sys: Arc<Mutex<Option<System>>>,
     last_smart_report: Arc<Mutex<Option<SmartReport>>>,
+    last_smart_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl HealthState {
@@ -33,9 +35,27 @@ impl HealthState {
             .and_then(|guard| guard.clone())
     }
 
+    /// Devuelve la caché solo si se leyó hace menos de `ttl_secs` segundos.
+    pub fn cached_smart_report_fresh(&self, ttl_secs: u64) -> Option<SmartReport> {
+        let fresh = self
+            .last_smart_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed().as_secs() < ttl_secs);
+        if fresh {
+            self.cached_smart_report()
+        } else {
+            None
+        }
+    }
+
     fn store_smart_report(&self, report: &SmartReport) {
         if let Ok(mut guard) = self.last_smart_report.lock() {
             *guard = Some(report.clone());
+        }
+        if let Ok(mut t) = self.last_smart_at.lock() {
+            *t = Some(std::time::Instant::now());
         }
     }
 }
@@ -211,6 +231,10 @@ pub struct SmartReport {
     pub notice: Option<String>,
     /// Líneas técnicas de diagnóstico para el acordeón de Doctor PC.
     pub raw_logs: Vec<String>,
+    /// Fecha y hora (local) de la lectura S.M.A.R.T.
+    pub read_at: String,
+    /// Indica si la lectura necesitó una elevación puntual (solo `smartctl`).
+    pub elevated_read: bool,
 }
 
 fn bytes_to_gb_rounded(bytes: u64) -> f64 {
@@ -336,12 +360,9 @@ pub async fn collect_system_metrics(state: &HealthState) -> Result<SystemMetrics
                 .map_err(|_| "Error interno accediendo al monitor de sistema.".to_string())?;
 
             if guard.is_none() {
-                let mut sys = System::new_with_specifics(
-                    RefreshKind::nothing()
-                        .with_cpu(CpuRefreshKind::everything())
-                        .with_memory(sysinfo::MemoryRefreshKind::everything()),
-                )
-                .map_err(|e| format!("No se pudo inicializar sysinfo: {e}"))?;
+                // Instancia vacía y compartida: nunca `new_all()` ni lista de procesos.
+                let mut sys =
+                    System::new().map_err(|e| format!("No se pudo inicializar sysinfo: {e}"))?;
                 std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
                 sys.refresh_cpu_usage();
                 sys.refresh_memory();
@@ -1048,6 +1069,7 @@ fn summarize_smart_report(disks: &[DiskSmartInfo], fallback_used: bool) -> (Smar
 pub async fn collect_smart_report(
     app: &AppHandle,
     state: &HealthState,
+    allow_elevation: bool,
 ) -> Result<SmartReport, String> {
     let mut logs = Vec::new();
 
@@ -1068,104 +1090,62 @@ pub async fn collect_smart_report(
                     .to_string(),
             ),
             raw_logs: logs,
+            read_at: storage::format_timestamp_es(),
+            elevated_read: false,
         };
         state.store_smart_report(&report);
         return Ok(report);
     };
 
-    logs.push(format!("[smartctl] {} --scan -j", smartctl_path.display()));
-    let (scan_json, scan_stderr, scan_code) =
-        run_smartctl_json(&smartctl_path, &["--scan", "-j"]).await?;
+    let (mut raws, mut permission_denied) = gather_unprivileged(&smartctl_path, &mut logs).await?;
+    let mut used_elevation = false;
+    let mut elevation_note: Option<String> = None;
 
-    let mut permission_denied = smartctl_has_permission_error(scan_json.as_ref(), &scan_stderr);
-    let mut devices: Vec<(String, String)> = Vec::new();
-
-    if let Some(arr) = scan_json
-        .as_ref()
-        .and_then(|v| v.get("devices"))
-        .and_then(|d| d.as_array())
-    {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                let dev_type = item
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                devices.push((name.to_string(), dev_type));
+    if permission_denied && allow_elevation {
+        logs.push("[smartctl] Sin permisos: solicitando elevación puntual (solo smartctl, una única petición).".to_string());
+        match gather_elevated(app, &smartctl_path, &mut logs).await {
+            Ok(elevated) if !elevated.is_empty() => {
+                permission_denied = elevated
+                    .iter()
+                    .any(|d| smartctl_has_permission_error(d.json.as_ref(), &d.stderr));
+                raws = elevated;
+                used_elevation = true;
+            }
+            Ok(_) => {
+                elevation_note = Some("La lectura elevada no devolvió unidades.".to_string());
+            }
+            Err(e) => {
+                logs.push(format!("[smartctl] Elevación no completada: {e}"));
+                elevation_note = Some(e);
             }
         }
-    }
-
-    if devices.is_empty() {
-        logs.push(format!(
-            "[smartctl] --scan -j no devolvió dispositivos (exit={scan_code:?})."
-        ));
     }
 
     let mut parsed_disks = Vec::new();
     let mut idx_counter = 0usize;
-
-    for (dev_name, dev_type) in devices {
-        let (mut dev_json, mut dev_stderr, mut exit_code) =
-            run_smartctl_json(&smartctl_path, &["-a", "-j", &dev_name]).await?;
-        logs.push(format!(
-            "[smartctl] -a -j {dev_name} -> exit={exit_code:?}"
-        ));
-
-        let open_failed = exit_code.is_some_and(|c| (c & 2) != 0)
-            && dev_json
-                .as_ref()
-                .and_then(|j| j.get("nvme_smart_health_information_log").or_else(|| j.get("ata_smart_attributes")))
-                .is_none();
-
-        if open_failed && !dev_type.is_empty() && dev_type != "auto" && !smartctl_has_permission_error(dev_json.as_ref(), &dev_stderr) {
-            if let Ok((retry_json, retry_stderr, retry_code)) =
-                run_smartctl_json(&smartctl_path, &["-a", "-j", "-d", &dev_type, &dev_name]).await
-            {
-                dev_json = retry_json;
-                dev_stderr = retry_stderr;
-                exit_code = retry_code;
-                logs.push(format!(
-                    "[smartctl] -a -j -d {dev_type} {dev_name} -> exit={exit_code:?}"
-                ));
-            }
-        }
-
-        if smartctl_has_permission_error(dev_json.as_ref(), &dev_stderr) {
-            permission_denied = true;
-            logs.push(format!(
-                "[smartctl] Permisos insuficientes leyendo {dev_name}."
-            ));
+    for dev in &raws {
+        let dev_name = dev.name.as_str();
+        if smartctl_has_permission_error(dev.json.as_ref(), &dev.stderr) {
+            logs.push(format!("[smartctl] Permisos insuficientes leyendo {dev_name}."));
             continue;
         }
-
-        if let Some(root) = dev_json.as_ref() {
-            if let Some(nvme_disk) = parse_nvme_smart_json(root, &dev_name, idx_counter) {
+        if let Some(root) = dev.json.as_ref() {
+            if let Some(nvme_disk) = parse_nvme_smart_json(root, dev_name, idx_counter) {
                 logs.push(format!(
                     "[smartctl] {dev_name} (NVMe): {} -> {:?} ({} °C, desgaste {}%)",
-                    nvme_disk.model,
-                    nvme_disk.health_status,
-                    nvme_disk.temperature_c,
-                    nvme_disk.wear_level_percent
+                    nvme_disk.model, nvme_disk.health_status, nvme_disk.temperature_c, nvme_disk.wear_level_percent
                 ));
                 parsed_disks.push(nvme_disk);
                 idx_counter += 1;
-            } else if let Some(ata_disk) = parse_ata_smart_json(root, &dev_name, idx_counter) {
+            } else if let Some(ata_disk) = parse_ata_smart_json(root, dev_name, idx_counter) {
                 logs.push(format!(
                     "[smartctl] {dev_name} ({}): {} -> {:?} ({} °C, ID5={})",
-                    ata_disk.interface_type,
-                    ata_disk.model,
-                    ata_disk.health_status,
-                    ata_disk.temperature_c,
-                    ata_disk.reallocated_sectors
+                    ata_disk.interface_type, ata_disk.model, ata_disk.health_status, ata_disk.temperature_c, ata_disk.reallocated_sectors
                 ));
                 parsed_disks.push(ata_disk);
                 idx_counter += 1;
             } else {
-                logs.push(format!(
-                    "[smartctl] {dev_name}: respuesta JSON sin tabla NVMe ni ATA S.M.A.R.T."
-                ));
+                logs.push(format!("[smartctl] {dev_name}: respuesta JSON sin tabla NVMe ni ATA S.M.A.R.T."));
             }
         }
     }
@@ -1173,10 +1153,10 @@ pub async fn collect_smart_report(
     let (disks, fallback_used, notice) = if parsed_disks.is_empty() {
         let fallback = build_sysinfo_fallback_disks();
         let notice = if permission_denied {
-            Some(
-                "No se pudieron leer los sensores físicos S.M.A.R.T. porque faltan permisos de administrador. Se muestran datos básicos de sysinfo."
-                    .to_string(),
-            )
+            Some(format!(
+                "No se pudieron leer los sensores físicos S.M.A.R.T. (faltan permisos de administrador{}). Se muestran datos básicos de capacidad; pulsa «Volver a comprobar discos» para reintentar.",
+                elevation_note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+            ))
         } else {
             Some(
                 "No se obtuvieron atributos S.M.A.R.T. de las unidades detectadas. Se muestran datos básicos de sysinfo."
@@ -1209,72 +1189,218 @@ pub async fn collect_smart_report(
         fallback_used,
         notice,
         raw_logs: logs,
+        read_at: storage::format_timestamp_es(),
+        elevated_read: used_elevation,
     };
     state.store_smart_report(&report);
     Ok(report)
 }
 
-/// Relanza la aplicación con privilegios elevados para permitir lecturas S.M.A.R.T. y actualizaciones del sistema.
-pub fn relaunch_elevated(app: &AppHandle) -> Result<(), String> {
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("No se pudo localizar el ejecutable actual: {e}"))?;
+#[allow(dead_code)]
+struct RawSmartDev {
+    name: String,
+    dev_type: String,
+    json: Option<Value>,
+    stderr: String,
+    code: Option<i32>,
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        let escaped = exe_path.to_string_lossy().replace('\'', "''");
-        let ps_script = format!("Start-Process -FilePath '{escaped}' -Verb RunAs");
-        let ps_path = updater::resolve_binary(app, "powershell")
-            .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
-
-        updater::new_std_command(&ps_path)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_script,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("No se pudo solicitar elevación UAC en Windows: {e}"))?;
-
-        app.exit(0);
-        return Ok(());
+/// Lectura sin privilegios: `--scan -j` y `-a -j` por disco.
+async fn gather_unprivileged(
+    smartctl_path: &Path,
+    logs: &mut Vec<String>,
+) -> Result<(Vec<RawSmartDev>, bool), String> {
+    logs.push(format!("[smartctl] {} --scan -j", smartctl_path.display()));
+    let (scan_json, scan_stderr, scan_code) =
+        run_smartctl_json(smartctl_path, &["--scan", "-j"]).await?;
+    let mut permission_denied = smartctl_has_permission_error(scan_json.as_ref(), &scan_stderr);
+    let devices = devices_from_scan(scan_json.as_ref());
+    if devices.is_empty() {
+        logs.push(format!("[smartctl] --scan -j no devolvió dispositivos (exit={scan_code:?})."));
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let pkexec_path = updater::resolve_binary(app, "pkexec").ok_or_else(|| {
-            "No se encontró 'pkexec' en el sistema. Ejecuta DTV Care con sudo si necesitas lectura S.M.A.R.T. directa."
-                .to_string()
-        })?;
+    let mut raws = Vec::new();
+    for (dev_name, dev_type) in devices {
+        let (mut json, mut stderr, mut code) =
+            run_smartctl_json(smartctl_path, &["-a", "-j", &dev_name]).await?;
+        logs.push(format!("[smartctl] -a -j {dev_name} -> exit={code:?}"));
 
-        let mut cmd = updater::new_std_command(&pkexec_path);
-        cmd.arg("env");
-        for var in [
-            "DISPLAY",
-            "XAUTHORITY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ] {
-            if let Ok(val) = std::env::var(var) {
-                cmd.arg(format!("{var}={val}"));
+        let open_failed = code.is_some_and(|c| (c & 2) != 0)
+            && json
+                .as_ref()
+                .and_then(|j| j.get("nvme_smart_health_information_log").or_else(|| j.get("ata_smart_attributes")))
+                .is_none();
+        if open_failed
+            && !dev_type.is_empty()
+            && dev_type != "auto"
+            && !smartctl_has_permission_error(json.as_ref(), &stderr)
+        {
+            if let Ok((rj, rs, rc)) =
+                run_smartctl_json(smartctl_path, &["-a", "-j", "-d", &dev_type, &dev_name]).await
+            {
+                json = rj;
+                stderr = rs;
+                code = rc;
+                logs.push(format!("[smartctl] -a -j -d {dev_type} {dev_name} -> exit={code:?}"));
             }
         }
-        cmd.arg(&exe_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("No se pudo iniciar la instancia elevada con pkexec: {e}"))?;
-
-        app.exit(0);
-        Ok(())
+        if smartctl_has_permission_error(json.as_ref(), &stderr) {
+            permission_denied = true;
+        }
+        raws.push(RawSmartDev { name: dev_name, dev_type, json, stderr, code });
     }
+    Ok((raws, permission_denied))
+}
+
+fn devices_from_scan(scan_json: Option<&Value>) -> Vec<(String, String)> {
+    scan_json
+        .and_then(|v| v.get("devices"))
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(|v| v.as_str())?;
+                    let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    Some((name.to_string(), ty.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Interpreta el volcado `@@SCAN` / `@@DEV <dev>` / `@@END <code>` generado por el script elevado.
+fn parse_elevated_dump(text: &str) -> Vec<RawSmartDev> {
+    let mut scan_buf = String::new();
+    let mut blocks: Vec<(String, String, Option<i32>)> = Vec::new();
+    let mut mode_scan = false;
+    for line in text.lines() {
+        let line_trim = line.trim_start_matches('\u{feff}');
+        if line_trim.trim() == "@@SCAN" {
+            mode_scan = true;
+        } else if let Some(dev) = line_trim.strip_prefix("@@DEV ") {
+            mode_scan = false;
+            blocks.push((dev.trim().to_string(), String::new(), None));
+        } else if let Some(code) = line_trim.strip_prefix("@@END ") {
+            if let Some(last) = blocks.last_mut() {
+                last.2 = code.trim().parse().ok();
+            }
+        } else if mode_scan {
+            scan_buf.push_str(line);
+            scan_buf.push('\n');
+        } else if let Some(last) = blocks.last_mut() {
+            last.1.push_str(line);
+            last.1.push('\n');
+        }
+    }
+    let types: std::collections::HashMap<String, String> =
+        devices_from_scan(serde_json::from_str::<Value>(&scan_buf).ok().as_ref())
+            .into_iter()
+            .collect();
+    blocks
+        .into_iter()
+        .map(|(name, body, code)| RawSmartDev {
+            dev_type: types.get(&name).cloned().unwrap_or_default(),
+            json: serde_json::from_str::<Value>(&body).ok(),
+            stderr: String::new(),
+            code,
+            name,
+        })
+        .collect()
+}
+
+/// Lectura elevada puntual: SOLO `smartctl`, en una única petición de contraseña (Linux, `pkexec`).
+#[cfg(not(target_os = "windows"))]
+async fn gather_elevated(
+    app: &AppHandle,
+    smartctl_path: &Path,
+    logs: &mut Vec<String>,
+) -> Result<Vec<RawSmartDev>, String> {
+    let pkexec = updater::resolve_binary(app, "pkexec")
+        .ok_or_else(|| "No se encontró 'pkexec' en el sistema.".to_string())?;
+    const SCRIPT: &str = r#"SM="$1"
+echo "@@SCAN"
+"$SM" --scan -j </dev/null
+"$SM" --scan </dev/null | while read -r dev opt typ rest; do
+  [ -n "$dev" ] || continue
+  echo "@@DEV $dev"
+  if [ "$opt" = "-d" ] && [ -n "$typ" ]; then "$SM" -a -j -d "$typ" "$dev" </dev/null; else "$SM" -a -j "$dev" </dev/null; fi
+  echo "@@END $?"
+done"#;
+    logs.push("[pkexec] sh -c <script smartctl --scan/-a -j> (una sola autenticación)".to_string());
+    let mut cmd = updater::new_tokio_command(&pkexec);
+    cmd.arg("/bin/sh")
+        .arg("-c")
+        .arg(SCRIPT)
+        .arg("sh")
+        .arg(smartctl_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+        .await
+        .map_err(|_| "Tiempo agotado esperando la autorización.".to_string())?
+        .map_err(|e| format!("No se pudo ejecutar pkexec: {e}"))?;
+    match out.status.code() {
+        Some(126) => return Err("Autorización cancelada o denegada.".to_string()),
+        Some(127) => return Err("pkexec no pudo autenticar la petición.".to_string()),
+        _ => {}
+    }
+    Ok(parse_elevated_dump(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Lectura elevada puntual en Windows: `smartctl` oculto y elevado (UAC), salida a un archivo temporal privado.
+#[cfg(target_os = "windows")]
+async fn gather_elevated(
+    app: &AppHandle,
+    smartctl_path: &Path,
+    logs: &mut Vec<String>,
+) -> Result<Vec<RawSmartDev>, String> {
+    let dir = storage::app_data_dir(app)?;
+    let stamp = std::process::id();
+    let out_file = dir.join(format!("smart-{stamp}.tmp"));
+    let ps_file = dir.join(format!("smart-{stamp}.ps1"));
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$sm='{sm}'; $o='{out}'\r\n\
+         $enc = New-Object System.Text.UTF8Encoding($false)\r\n\
+         $sb = New-Object System.Text.StringBuilder\r\n\
+         [void]$sb.AppendLine('@@SCAN')\r\n\
+         [void]$sb.AppendLine((& $sm --scan -j | Out-String))\r\n\
+         foreach ($line in (& $sm --scan)) {{\r\n\
+           $dev = ($line -split '\\s+')[0]; if (-not $dev) {{ continue }}\r\n\
+           [void]$sb.AppendLine('@@DEV ' + $dev)\r\n\
+           [void]$sb.AppendLine((& $sm -a -j $dev | Out-String))\r\n\
+           [void]$sb.AppendLine('@@END ' + $LASTEXITCODE)\r\n\
+         }}\r\n\
+         [System.IO.File]::WriteAllText($o, $sb.ToString(), $enc)\r\n",
+        sm = q(smartctl_path),
+        out = q(&out_file)
+    );
+    std::fs::write(&ps_file, script).map_err(|e| format!("No se pudo preparar la lectura elevada: {e}"))?;
+    let launcher = format!(
+        "Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','\"{}\"'",
+        ps_file.to_string_lossy().replace('\'', "''")
+    );
+    logs.push("[UAC] powershell elevado oculto ejecutando solo smartctl.".to_string());
+    let mut cmd = updater::new_tokio_command(Path::new("powershell.exe"));
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &launcher])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let res = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
+    let _ = std::fs::remove_file(&ps_file);
+    let result = match res {
+        Err(_) => Err("Tiempo agotado esperando la autorización UAC.".to_string()),
+        Ok(Err(e)) => Err(format!("No se pudo solicitar UAC: {e}")),
+        Ok(Ok(out)) if !out.status.success() => Err("Autorización UAC cancelada o denegada.".to_string()),
+        Ok(Ok(_)) => std::fs::read_to_string(&out_file)
+            .map(|t| parse_elevated_dump(&t))
+            .map_err(|e| format!("No se pudo leer el resultado elevado: {e}")),
+    };
+    let _ = std::fs::remove_file(&out_file);
+    result
 }
 
 /// Construye el informe técnico en texto plano con cabecera oficial de DTV Urquiza S.L.

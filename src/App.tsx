@@ -4,18 +4,7 @@ import { EulaModal } from "./components/EulaModal";
 import { Sidebar } from "./components/Sidebar";
 import { SupportModal } from "./components/SupportModal";
 import { BRANDING } from "./config/branding";
-import {
-  INITIAL_ANTIVIRUS_LOGS,
-  INITIAL_CLEANUP_CATEGORIES,
-  INITIAL_DEPENDENCIES,
-  INITIAL_DISKS,
-  INITIAL_HISTORY,
-  INITIAL_METRICS,
-  INITIAL_QUARANTINE,
-  INITIAL_SECURITY,
-  INITIAL_UPDATABLE_APPS,
-  INITIAL_UPDATER_LOGS,
-} from "./data/mockData";
+import { getMetricsSnapshot, setMetrics } from "./state/telemetry";
 import {
   addHistoryEntry,
   analyzeCleanup,
@@ -29,6 +18,7 @@ import {
   getHistory,
   getSettings,
   getSmartHealth,
+  getCachedSmartReport,
   getSystemMetrics,
   installMissingDependencies,
   isTauriRuntime,
@@ -40,7 +30,6 @@ import {
   onTrayQuickCheck,
   onUsbDetected,
   openExternalUrl,
-  relaunchElevated,
   restoreQuarantineItem,
   runEicarVerification,
   runOneClickCheck,
@@ -70,7 +59,6 @@ import type {
   ScanState,
   SecurityOverview,
   SmartReport,
-  SystemMetrics,
   ThemeMode,
   UpdatableApp,
   UsbDetectedEvent,
@@ -84,7 +72,7 @@ import { InicioView } from "./views/InicioView";
 
 const THEME_STORAGE_KEY = "dtv-care-theme";
 const SETTINGS_STORAGE_KEY = "dtv-care-settings";
-const MAX_LOG_LINES = 500;
+const MAX_LOG_LINES = 200;
 
 const TAB_HEADER: Record<NavTab, { title: string; subtitle: string }> = {
   inicio: {
@@ -214,60 +202,39 @@ export function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(!inTauri);
   const [lastDepsReport, setLastDepsReport] = useState<DependenciesReport | null>(null);
 
-  const [security, setSecurity] = useState<SecurityOverview>(() =>
-    inTauri
-      ? {
-          level: "amber",
-          headline: "Comprobando estado de protección...",
-          description: "Verificando herramientas nativas y base de firmas ClamAV.",
-          signaturesUpdatedAt: "Comprobando...",
-          signaturesVersion: "Comprobando",
-          lastScanAt: "Sin análisis aún",
-          threatsBlockedCount: 0,
-        }
-      : INITIAL_SECURITY
-  );
-  const [metrics, setMetrics] = useState<SystemMetrics>(() =>
-    inTauri
-      ? {
-          cpuPercent: 0,
-          ramUsedGb: 0,
-          ramTotalGb: 0,
-          diskUsedGb: 0,
-          diskTotalGb: 0,
-          diskFreeGb: 0,
-          volumes: [],
-          smartSummaryLevel: "emerald",
-          smartSummaryText: "Comprobando unidades...",
-          uptimeLabel: "Calculando...",
-          osName: "Cargando...",
-        }
-      : INITIAL_METRICS
-  );
+  const [security, setSecurity] = useState<SecurityOverview>({
+    level: "amber",
+    headline: "Comprobando estado de protección...",
+    description: "Verificando herramientas nativas y base de firmas ClamAV.",
+    signaturesUpdatedAt: "Comprobando...",
+    signaturesVersion: "Comprobando",
+    lastScanAt: "Sin análisis aún",
+    threatsBlockedCount: 0,
+  });
   const [dependencies, setDependencies] = useState<DependencyStatus[]>(() =>
-    inTauri ? [] : INITIAL_DEPENDENCIES
+    []
   );
   const [disks, setDisks] = useState<DiskSmartInfo[]>(() =>
-    inTauri ? [] : INITIAL_DISKS
+    []
   );
   const [smartReport, setSmartReport] = useState<SmartReport | null>(null);
   const [cleanupCategories, setCleanupCategories] = useState<CleanupCategory[]>(() =>
-    inTauri ? [] : INITIAL_CLEANUP_CATEGORIES
+    []
   );
   const [cleanupAnalyzed, setCleanupAnalyzed] = useState(false);
   const [updatableApps, setUpdatableApps] = useState<UpdatableApp[]>(() =>
-    inTauri ? [] : INITIAL_UPDATABLE_APPS
+    []
   );
   const [appsReport, setAppsReport] = useState<AppsScanReport | null>(null);
   const [appsLoading, setAppsLoading] = useState(false);
   const [doctorLogs, setDoctorLogs] = useState<string[]>(() =>
-    inTauri ? [] : INITIAL_UPDATER_LOGS
+    []
   );
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>(() =>
-    inTauri ? [] : INITIAL_QUARANTINE
+    []
   );
   const [history, setHistory] = useState<HistoryEntry[]>(() =>
-    inTauri ? [] : INITIAL_HISTORY
+    []
   );
   const [appRelease, setAppRelease] = useState<AppReleaseInfo | null>(null);
   const [releaseBannerDismissed, setReleaseBannerDismissed] = useState(false);
@@ -305,7 +272,7 @@ export function App() {
     totalEstimatedFiles: 0,
     currentFile: "",
     threatsFound: 0,
-    rawLogs: inTauri ? [] : INITIAL_ANTIVIRUS_LOGS,
+    rawLogs: [],
     customPaths: [],
     errorMessage: null,
   });
@@ -413,7 +380,6 @@ export function App() {
     let disposed = false;
 
     const hydrate = async () => {
-      setAppsLoading(true);
       const [
         settingsRes,
         quarantineRes,
@@ -421,15 +387,13 @@ export function App() {
         depsRes,
         metricsRes,
         smartRes,
-        appsRes,
       ] = await Promise.allSettled([
         getSettings(),
         listQuarantine(),
         getHistory(),
         checkDependencies(),
         getSystemMetrics(),
-        getSmartHealth(),
-        listUpgradableApps(),
+        getCachedSmartReport(),
       ]);
 
       if (disposed) return;
@@ -463,7 +427,7 @@ export function App() {
         setMetrics(metricsRes.value);
       }
 
-      if (smartRes.status === "fulfilled") {
+      if (smartRes.status === "fulfilled" && smartRes.value) {
         const rep = smartRes.value;
         setSmartReport(rep);
         setDisks(rep.disks);
@@ -474,23 +438,36 @@ export function App() {
           smartSummaryText: rep.summaryText,
         }));
       }
-
-      if (appsRes.status === "fulfilled") {
-        const rep = appsRes.value;
-        setAppsReport(rep);
-        setUpdatableApps(rep.apps);
-        setDoctorLogs((prev) => appendLimitedLogs(prev, rep.rawLogs));
-      }
-      setAppsLoading(false);
     };
 
-    const metricsInterval = window.setInterval(() => {
+    // CPU/RAM: refresco cada 4 s solo en primer plano; detenido por completo con la ventana oculta.
+    let metricsInterval: number | null = null;
+    const pollMetrics = () => {
       void getSystemMetrics()
         .then((m) => {
           if (!disposed) setMetrics(m);
         })
         .catch(() => {});
-    }, 3000);
+    };
+    const stopMetricsPolling = () => {
+      if (metricsInterval !== null) {
+        window.clearInterval(metricsInterval);
+        metricsInterval = null;
+      }
+    };
+    const startMetricsPolling = () => {
+      if (metricsInterval !== null || document.hidden) return;
+      pollMetrics();
+      metricsInterval = window.setInterval(pollMetrics, 4000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stopMetricsPolling();
+      else startMetricsPolling();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onVisibilityChange);
+    window.addEventListener("focus", onVisibilityChange);
+    startMetricsPolling();
 
     const unlisteners: Array<() => void> = [];
 
@@ -654,7 +631,10 @@ export function App() {
 
     return () => {
       disposed = true;
-      window.clearInterval(metricsInterval);
+      stopMetricsPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onVisibilityChange);
+      window.removeEventListener("focus", onVisibilityChange);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -860,69 +840,8 @@ export function App() {
       return;
     }
 
-    if (oneClickTimerRef.current !== null)
-      window.clearInterval(oneClickTimerRef.current);
-
-    const steps = [
-      { pct: 15, label: "Comprobando firmas de virus (freshclam)..." },
-      { pct: 40, label: "Analizando descargas y archivos recientes (clamscan)..." },
-      { pct: 68, label: "Leyendo sensores S.M.A.R.T. de los discos (smartctl)..." },
-      { pct: 86, label: "Calculando archivos temporales y actualizaciones..." },
-      { pct: 100, label: "Revisión completada" },
-    ];
-    let stepIndex = 0;
-
-    setOneClickState({
-      running: true,
-      progress: 8,
-      currentStep: steps[0].label,
-      lastCompletedAt: null,
-      summary: null,
-    });
-
-    oneClickTimerRef.current = window.setInterval(() => {
-      stepIndex += 1;
-      if (stepIndex >= steps.length) {
-        if (oneClickTimerRef.current !== null) {
-          window.clearInterval(oneClickTimerRef.current);
-          oneClickTimerRef.current = null;
-        }
-        const timestamp = formatCurrentTimestamp();
-        const alertCount = disks.filter((d) => d.status !== "emerald").length;
-        const summary =
-          alertCount > 0
-            ? `Equipo sin amenazas activas. Recuerda revisar el aviso preventivo S.M.A.R.T. (${alertCount} disco) en Doctor PC.`
-            : "Equipo limpio, seguro y con todos los discos en buen estado.";
-
-        setOneClickState({
-          running: false,
-          progress: 100,
-          currentStep: "Revisión completada",
-          lastCompletedAt: timestamp,
-          summary,
-        });
-        setSecurity((prev) => ({
-          ...prev,
-          lastScanAt: timestamp,
-        }));
-        void pushHistory({
-          type: "one-click",
-          title: "Revisión Completa en 1 Clic",
-          summary,
-          result: alertCount > 0 ? "amber" : "emerald",
-          durationLabel: "4 s",
-        });
-        showToast("Revisión completa en 1 clic finalizada.");
-        return;
-      }
-
-      setOneClickState((prev) => ({
-        ...prev,
-        progress: steps[stepIndex].pct,
-        currentStep: steps[stepIndex].label,
-      }));
-    }, 650);
-  }, [oneClickState.running, inTauri, disks, showToast]);
+    showToast("Función disponible solo en la aplicación de escritorio DTV Care.");
+  }, [oneClickState.running, inTauri, showToast]);
 
   oneClickHandlerRef.current = () => {
     void handleRunOneClickCheck();
@@ -993,18 +912,7 @@ export function App() {
       return;
     }
 
-    setInstallingDeps(true);
-    window.setTimeout(() => {
-      setDependencies((prev) =>
-        prev.map((dep) => ({
-          ...dep,
-          installed: true,
-          version: dep.version === "No disponible" ? "Instalado" : dep.version,
-        }))
-      );
-      setInstallingDeps(false);
-      showToast("Componentes instalados automáticamente.");
-    }, 800);
+    showToast("Función disponible solo en la aplicación de escritorio DTV Care.");
   };
 
   const handleStartScan = async (mode: ScanMode, customPaths?: string[]) => {
@@ -1019,7 +927,7 @@ export function App() {
         progress: 2,
         scannedFiles: 0,
         totalEstimatedFiles: 0,
-        currentFile: "Iniciando clamscan...",
+        currentFile: "Cargando base de firmas en memoria (puede tardar unos segundos)...",
         threatsFound: 0,
         errorMessage: null,
       }));
@@ -1043,97 +951,7 @@ export function App() {
       return;
     }
 
-    if (scanTimerRef.current !== null) window.clearInterval(scanTimerRef.current);
-
-    const totalFiles =
-      mode === "full"
-        ? 184500
-        : mode === "quick"
-          ? 15200
-          : Math.max(120, targets.length * 420);
-
-    const sampleFiles =
-      mode === "custom" && targets.length > 0
-        ? targets
-        : [
-            "/home/usuario/Descargas/presupuesto_cliente.pdf",
-            "/home/usuario/Documentos/facturas_2026.xlsx",
-            "/home/usuario/.cache/mozilla/firefox/cache2/entries",
-            "/tmp/actualizador_paquetes.tmp",
-            "/home/usuario/Escritorio/accesos_directos",
-          ];
-
-    const modeTitle =
-      mode === "full"
-        ? "Análisis completo antivirus"
-        : mode === "quick"
-          ? "Análisis rápido antivirus"
-          : "Análisis personalizado antivirus";
-
-    let progress = 0;
-    let tick = 0;
-
-    setScanState((prev) => ({
-      ...prev,
-      status: "running",
-      mode,
-      progress: 4,
-      scannedFiles: Math.round(totalFiles * 0.04),
-      totalEstimatedFiles: totalFiles,
-      currentFile: sampleFiles[0],
-      threatsFound: 0,
-      errorMessage: null,
-      rawLogs: [
-        ...prev.rawLogs,
-        `[${new Date().toLocaleTimeString("es-ES")}] clamscan --recursive (${mode}) iniciado...`,
-      ],
-    }));
-
-    scanTimerRef.current = window.setInterval(() => {
-      tick += 1;
-      progress = Math.min(100, progress + (mode === "full" ? 10 : 18));
-      const file = sampleFiles[tick % sampleFiles.length];
-      const scanned = Math.round((totalFiles * progress) / 100);
-
-      if (progress >= 100) {
-        if (scanTimerRef.current !== null) {
-          window.clearInterval(scanTimerRef.current);
-          scanTimerRef.current = null;
-        }
-        const timestamp = formatCurrentTimestamp();
-        setScanState((prev) => ({
-          ...prev,
-          status: "completed",
-          progress: 100,
-          scannedFiles: totalFiles,
-          currentFile: file,
-          rawLogs: [
-            ...prev.rawLogs,
-            `[${new Date().toLocaleTimeString("es-ES")}] Scanned files: ${totalFiles} | Infected files: 0 | Status: OK`,
-          ],
-        }));
-        setSecurity((prev) => ({
-          ...prev,
-          lastScanAt: timestamp,
-        }));
-        void pushHistory({
-          type: "scan",
-          title: modeTitle,
-          summary: `${totalFiles.toLocaleString("es-ES")} archivos analizados · Sin amenazas`,
-          result: "emerald",
-          durationLabel: mode === "full" ? "10 s" : "6 s",
-        });
-        showToast(`${modeTitle} completado sin amenazas.`);
-        return;
-      }
-
-      setScanState((prev) => ({
-        ...prev,
-        progress,
-        scannedFiles: scanned,
-        currentFile: file,
-      }));
-    }, 450);
+    showToast("Función disponible solo en la aplicación de escritorio DTV Care.");
   };
 
   const handleCancelScan = async () => {
@@ -1253,7 +1071,7 @@ export function App() {
   const handleRefreshSmart = async () => {
     if (inTauri) {
       try {
-        const rep = await getSmartHealth();
+        const rep = await getSmartHealth(true);
         setSmartReport(rep);
         setDisks(rep.disks);
         setDoctorLogs((prev) => appendLimitedLogs(prev, rep.rawLogs));
@@ -1273,27 +1091,7 @@ export function App() {
       return;
     }
 
-    setDisks((prev) =>
-      prev.map((disk) => ({
-        ...disk,
-        temperatureC:
-          disk.id === "disk-nvme" ? 36 + Math.floor(Math.random() * 3) : disk.temperatureC,
-      }))
-    );
-    setDoctorLogs((prev) => [
-      ...prev,
-      `[${new Date().toLocaleTimeString("es-ES")}] smartctl: lectura S.M.A.R.T. actualizada correctamente.`,
-    ]);
-    showToast("Lectura S.M.A.R.T. actualizada.");
-  };
-
-  const handleRelaunchElevated = async () => {
-    if (!inTauri) return;
-    try {
-      await relaunchElevated();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    }
+    showToast("Lectura S.M.A.R.T. no disponible fuera de la aplicación de escritorio.");
   };
 
   const handleAnalyzeCleanup = async () => {
@@ -1362,41 +1160,7 @@ export function App() {
       }
     }
 
-    const freedMb = cleanupCategories
-      .filter((c) => c.selected)
-      .reduce((acc, c) => acc + c.sizeMb, 0);
-    const deletedFiles = cleanupCategories
-      .filter((c) => c.selected)
-      .reduce((acc, c) => acc + c.filesCount, 0);
-
-    const nextCats = cleanupCategories.map((cat) =>
-      cat.selected ? { ...cat, sizeMb: 0, filesCount: 0, selected: false } : cat
-    );
-    setCleanupCategories(nextCats);
-    setMetrics((prev) => ({
-      ...prev,
-      diskUsedGb: Math.max(100, Number((prev.diskUsedGb - freedMb / 1024).toFixed(1))),
-    }));
-    setDoctorLogs((prev) => [
-      ...prev,
-      `[${new Date().toLocaleTimeString("es-ES")}] optimizer: limpieza completada, liberados ${freedMb} MB.`,
-    ]);
-    void pushHistory({
-      type: "cleanup",
-      title: "Limpieza segura del equipo",
-      summary: `${freedMb.toLocaleString("es-ES")} MB liberados en carpetas seguras`,
-      result: "emerald",
-      durationLabel: "2 s",
-    });
-    showToast(`Limpieza completada: ${freedMb.toLocaleString("es-ES")} MB liberados.`);
-    return {
-      freedMb,
-      freedBytes: Math.round(freedMb * 1024 * 1024),
-      deletedFiles,
-      skippedFiles: 0,
-      categories: nextCats,
-      rawLogs: [],
-    };
+    return null;
   };
 
   const handleRefreshApps = async () => {
@@ -1490,35 +1254,7 @@ export function App() {
       return;
     }
 
-    setUpdatableApps((prev) =>
-      prev.map((app) => (app.id === id ? { ...app, status: "updating" } : app))
-    );
-    window.setTimeout(() => {
-      let updatedName = "";
-      let nextVersion = "";
-      setUpdatableApps((prev) =>
-        prev.map((app) => {
-          if (app.id !== id) return app;
-          updatedName = app.name;
-          nextVersion = app.latestVersion;
-          return { ...app, currentVersion: app.latestVersion, status: "updated" };
-        })
-      );
-      if (updatedName) {
-        setDoctorLogs((prev) => [
-          ...prev,
-          `[${new Date().toLocaleTimeString("es-ES")}] updater: ${updatedName} actualizado a ${nextVersion}`,
-        ]);
-        void pushHistory({
-          type: "update",
-          title: `Actualización de ${updatedName}`,
-          summary: `Actualizado correctamente a la versión ${nextVersion}`,
-          result: "emerald",
-          durationLabel: "3 s",
-        });
-        showToast(`${updatedName} actualizado a ${nextVersion}.`);
-      }
-    }, 800);
+    showToast("Función disponible solo en la aplicación de escritorio DTV Care.");
   };
 
   const handleUpdateSelectedApps = async (ids: string[]) => {
@@ -1543,42 +1279,7 @@ export function App() {
       return;
     }
 
-    if (updateTimerRef.current !== null) window.clearInterval(updateTimerRef.current);
-
-    setUpdatableApps((prev) =>
-      prev.map((app) =>
-        app.status === "pending" ? { ...app, status: "updating" } : app
-      )
-    );
-
-    let idx = 0;
-    updateTimerRef.current = window.setInterval(() => {
-      const targetId = pendingIds[idx];
-      if (!targetId) {
-        if (updateTimerRef.current !== null) {
-          window.clearInterval(updateTimerRef.current);
-          updateTimerRef.current = null;
-        }
-        void pushHistory({
-          type: "update",
-          title: "Actualizador de programas",
-          summary: `${pendingIds.length} programas actualizados a su última versión`,
-          result: "emerald",
-          durationLabel: "4 s",
-        });
-        showToast("Todos los programas han quedado actualizados.");
-        return;
-      }
-
-      setUpdatableApps((prev) =>
-        prev.map((app) =>
-          app.id === targetId
-            ? { ...app, currentVersion: app.latestVersion, status: "updated" }
-            : app
-        )
-      );
-      idx += 1;
-    }, 550);
+    showToast("Función disponible solo en la aplicación de escritorio DTV Care.");
   };
 
   const handleCheckAppRelease = async (): Promise<AppReleaseInfo | null> => {
@@ -1590,19 +1291,8 @@ export function App() {
       return info;
     }
 
-    const mockInfo: AppReleaseInfo = {
-      currentVersion: BRANDING.version,
-      latestVersion: BRANDING.version,
-      updateAvailable: false,
-      releaseUrl: `${BRANDING.repository}/releases`,
-      releaseName: null,
-      publishedAt: null,
-      notesPreview: null,
-      statusMessage: `Tienes instalada la última versión estable (${BRANDING.appName} v${BRANDING.version}).`,
-    };
-    setAppRelease(mockInfo);
-    showToast(mockInfo.statusMessage);
-    return mockInfo;
+    showToast("La comprobación de versión solo está disponible en la aplicación de escritorio.");
+    return null;
   };
 
   const handleRestoreQuarantine = async (id: string) => {
@@ -1848,7 +1538,6 @@ export function App() {
             {activeTab === "inicio" && (
               <InicioView
                 security={security}
-                metrics={metrics}
                 dependencies={dependencies}
                 usbShield={settings.usbShield}
                 platform={platform}
@@ -1889,7 +1578,6 @@ export function App() {
                 appsLoading={appsLoading}
                 techLogs={doctorLogs}
                 onRefreshSmart={handleRefreshSmart}
-                onRelaunchElevated={handleRelaunchElevated}
                 onAnalyzeCleanup={handleAnalyzeCleanup}
                 onToggleCleanupCategory={handleToggleCleanupCategory}
                 onExecuteCleanup={handleExecuteCleanup}
@@ -1941,7 +1629,7 @@ export function App() {
         onClose={() => setSupportOpen(false)}
         reportData={{
           security,
-          metrics,
+          metrics: getMetricsSnapshot(),
           dependencies,
           disks,
           quarantine,

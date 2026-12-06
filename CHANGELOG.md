@@ -3,6 +3,18 @@
 Todos los cambios relevantes de **DTV Care** se documentan en este archivo.
 El formato sigue la especificación [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto utiliza [Versionado Semántico (SemVer)](https://semver.org/lang/es/).
 
+## [1.2.0] - 2026-12-06
+
+### Corregido
+- **Actualizador de programas sin entradas inventadas:** el parser de `dnf`/`dnf5` aceptaba cualquier línea con 3 o más palabras cuya primera contuviera un punto, y solo descartaba cabeceras en inglés; así, líneas de `dnf5` en español (progreso de repositorios, «Repositorios cargados.», resúmenes) se mostraban como programas. Además se inventaban versiones (`Instalada`, `Nueva`) y `winget --include-unknown` mostraba filas con versión `Desconocida`. Ahora el parseo es estricto por gestor (`dnf`: exactamente 3 columnas `<pkg>.<arch> <versión> <repo>` con `LC_ALL=C`; `apt`: solo líneas con `[upgradable from:`; `flatpak`: 3 columnas tabuladas; `winget`: tras la línea `---`, con versiones reales y distintas) y no existe ningún dato simulado.
+
+### Cambiado
+- **Permisos S.M.A.R.T. mínimos:** eliminado el botón de relanzar la aplicación como administrador. Solo `smartctl` se eleva, bajo demanda y en una única petición (`pkexec sh -c` en Linux; PowerShell oculto con UAC y archivo temporal privado en Windows). Caché de sesión con hora de la última lectura y botón *Volver a comprobar discos*.
+- **Arranque y navegación más rápidos:** ya no se lanzan `smartctl` ni el actualizador al abrir la app; la Revisión Completa ejecuta en paralelo análisis, S.M.A.R.T./métricas y cálculo de temporales.
+- **Menor consumo:** `sysinfo` reutilizable sin lista de procesos, refresco de CPU/RAM cada 4 s y detenido con la ventana oculta, telemetría fuera del estado raíz de React, búfer circular de 200 líneas de log, Escudo USB dormido cuando está desactivado (5 s de sondeo cuando está activo) y perfil `release` con LTO *thin*.
+- **ClamAV más rápido:** progreso IPC limitado a 200 ms, `clamdscan --multiscan --fdpass` si `clamd` responde, límites de tamaño/recursión, `--cross-fs=no`, exclusiones seguras, baja prioridad de CPU y mensaje de carga de firmas.
+- Eliminados los datos de demostración (`mockData`) del código de la interfaz.
+
 ## [1.1.0] - 2026-12-06
 
 ### Añadido

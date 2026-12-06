@@ -27,6 +27,7 @@ use crate::updater::{
 use crate::usb_monitor::UsbMonitorState;
 
 const EVENT_ONE_CLICK_PROGRESS: &str = "one-click-progress";
+const SMART_CACHE_TTL_SECS: u64 = 600;
 
 /// Estado sincronizado con `settings.minimizeToTray` para el evento de cierre de ventana.
 pub struct TraySettingsState {
@@ -319,19 +320,26 @@ pub async fn get_system_metrics(
     health::collect_system_metrics(&health_state).await
 }
 
-/// Ejecuta lectura S.M.A.R.T. con `smartctl` o devuelve datos básicos de `sysinfo` si faltan permisos.
+/// Devuelve la última lectura S.M.A.R.T. guardada en memoria (sin ejecutar nada ni pedir permisos).
+#[tauri::command]
+pub fn get_cached_smart_report(health_state: State<'_, HealthState>) -> Option<SmartReport> {
+    health_state.cached_smart_report()
+}
+
+/// Lee S.M.A.R.T. bajo demanda (clic del usuario). Si `refresh` es `false` y hay caché de sesión, la devuelve
+/// sin volver a pedir contraseña; si no, lee con `smartctl` y eleva solo ese comando si es imprescindible.
 #[tauri::command]
 pub async fn get_smart_health(
     app: AppHandle,
     health_state: State<'_, HealthState>,
+    refresh: bool,
 ) -> Result<SmartReport, String> {
-    health::collect_smart_report(&app, &health_state).await
-}
-
-/// Relanza DTV Care con privilegios elevados para acceder a sensores S.M.A.R.T. completos.
-#[tauri::command]
-pub fn relaunch_elevated(app: AppHandle) -> Result<(), String> {
-    health::relaunch_elevated(&app)
+    if !refresh {
+        if let Some(cached) = health_state.cached_smart_report() {
+            return Ok(cached);
+        }
+    }
+    health::collect_smart_report(&app, &health_state, true).await
 }
 
 /// Analiza sin borrar cuánto espacio seguro puede recuperarse en el equipo (paso 1).
@@ -402,103 +410,111 @@ pub async fn run_one_click_check(
     let (prog_tx, mut prog_rx) = mpsc::channel::<u8>(64);
     let (done_tx, mut done_rx) = oneshot::channel::<ScanOutcome>();
 
-    let mut scanned_files = 0u64;
-    let mut threats_found = 0u32;
-    let mut scan_skipped_reason: Option<String> = None;
+    let scan_fut = async {
+        let mut scanned_files = 0u64;
+        let mut threats_found = 0u32;
+        let mut scan_skipped_reason: Option<String> = None;
 
-    match scanner::start_scan_with_hooks(
-        &app,
-        &scanner_state,
-        ScanMode::Quick,
-        Vec::new(),
-        false,
-        Some(prog_tx),
-        Some(done_tx),
-    )
-    .await
-    {
-        Ok(()) => {
-            let mut prog_open = true;
-            let outcome = loop {
-                tokio::select! {
-                    biased;
-                    res = &mut done_rx => {
-                        break res.ok();
-                    }
-                    maybe_pct = prog_rx.recv(), if prog_open => {
-                        if let Some(pct) = maybe_pct {
-                            let mapped = 6 + ((pct as u16 * 52) / 100) as u8;
-                            emit_one_click(
-                                &app,
-                                OneClickProgressEvent {
-                                    running: true,
-                                    progress: mapped.min(58),
-                                    current_step: format!("Paso 1/3 · Analizando archivos clave ({pct} %)..."),
-                                    step_index: 1,
-                                    total_steps: 3,
-                                },
-                            );
-                        } else {
-                            prog_open = false;
+        match scanner::start_scan_with_hooks(
+            &app,
+            &scanner_state,
+            ScanMode::Quick,
+            Vec::new(),
+            false,
+            Some(prog_tx),
+            Some(done_tx),
+        )
+        .await
+        {
+            Ok(()) => {
+                let mut prog_open = true;
+                let outcome = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut done_rx => {
+                            break res.ok();
+                        }
+                        maybe_pct = prog_rx.recv(), if prog_open => {
+                            if let Some(pct) = maybe_pct {
+                                let mapped = 6 + ((pct as u16 * 52) / 100) as u8;
+                                emit_one_click(
+                                    &app,
+                                    OneClickProgressEvent {
+                                        running: true,
+                                        progress: mapped.min(58),
+                                        current_step: format!("Paso 1/3 · Analizando archivos clave ({pct} %)..."),
+                                        step_index: 1,
+                                        total_steps: 3,
+                                    },
+                                );
+                            } else {
+                                prog_open = false;
+                            }
                         }
                     }
-                }
-            };
+                };
 
-            if let Some(out) = outcome {
-                scanned_files = out.scanned_files;
-                threats_found = out.threats_found;
-                if out.cancelled {
-                    emit_one_click(
-                        &app,
-                        OneClickProgressEvent {
-                            running: false,
-                            progress: 0,
-                            current_step: "Revisión cancelada manualmente.".to_string(),
-                            step_index: 1,
-                            total_steps: 3,
-                        },
-                    );
-                    return Err("La Revisión Completa fue cancelada por el usuario.".to_string());
-                }
-                if let Some(err) = out.error {
-                    scan_skipped_reason = Some(err);
+                if let Some(out) = outcome {
+                    scanned_files = out.scanned_files;
+                    threats_found = out.threats_found;
+                    if out.cancelled {
+                        emit_one_click(
+                            &app,
+                            OneClickProgressEvent {
+                                running: false,
+                                progress: 0,
+                                current_step: "Revisión cancelada manualmente.".to_string(),
+                                step_index: 1,
+                                total_steps: 3,
+                            },
+                        );
+                        return Err("La Revisión Completa fue cancelada por el usuario.".to_string());
+                    }
+                    if let Some(err) = out.error {
+                        scan_skipped_reason = Some(err);
+                    }
                 }
             }
+            Err(reason) => {
+                scan_skipped_reason = Some(reason);
+            }
         }
-        Err(reason) => {
-            scan_skipped_reason = Some(reason);
-        }
-    }
+        Ok::<(u64, u32, Option<String>), String>((scanned_files, threats_found, scan_skipped_reason))
+
+    };
 
     emit_one_click(
         &app,
         OneClickProgressEvent {
             running: true,
-            progress: 62,
-            current_step: "Paso 2/3 · Comprobando salud física S.M.A.R.T. de los discos..."
+            progress: 30,
+            current_step: "Analizando amenazas · calculando temporales y salud de discos en paralelo..."
                 .to_string(),
             step_index: 2,
             total_steps: 3,
         },
     );
 
-    let smart_report = health::collect_smart_report(&app, &health_state).await?;
-    let metrics = health::collect_system_metrics(&health_state).await?;
+    let side_fut = async {
+        let smart_fut = async {
+            match health_state.cached_smart_report_fresh(SMART_CACHE_TTL_SECS) {
+                Some(cached) => Ok(cached),
+                None => health::collect_smart_report(&app, &health_state, true).await,
+            }
+        };
+        tokio::join!(
+            smart_fut,
+            health::collect_system_metrics(&health_state),
+            optimizer::analyze_cleanup(&app)
+        )
+    };
 
-    emit_one_click(
-        &app,
-        OneClickProgressEvent {
-            running: true,
-            progress: 84,
-            current_step: "Paso 3/3 · Calculando archivos temporales limpiables de forma segura..."
-                .to_string(),
-            step_index: 3,
-            total_steps: 3,
-        },
-    );
+    let (scan_res, (smart_res, metrics_res, cleanup_res)) = tokio::join!(scan_fut, side_fut);
+    let (scanned_files, threats_found, scan_skipped_reason) = scan_res?;
+    let smart_report = smart_res?;
+    let metrics = metrics_res?;
+    let cleanup_report = cleanup_res?;
 
-    let cleanup_report = optimizer::analyze_cleanup(&app).await?;
     let completed_at = storage::format_timestamp_es();
     let duration_label = storage::format_duration_es(started.elapsed().as_secs());
 
@@ -577,7 +593,7 @@ pub async fn export_technician_report(
 ) -> Result<ExportReportResult, String> {
     let smart = match health_state.cached_smart_report() {
         Some(cached) => cached,
-        None => health::collect_smart_report(&app, &health_state).await?,
+        None => health::collect_smart_report(&app, &health_state, false).await?,
     };
     let metrics = health::collect_system_metrics(&health_state).await?;
     let deps = updater::check_dependencies(&app).await?;

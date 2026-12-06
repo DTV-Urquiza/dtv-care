@@ -219,6 +219,8 @@ export interface SmartReport {
   fallbackUsed: boolean;
   notice: string | null;
   rawLogs: string[];
+  readAt: string;
+  elevatedRead: boolean;
 }
 
 /** Categoría de archivos temporales candidatos a limpieza segura. */

@@ -21,6 +21,9 @@ use crate::updater;
 
 const EVENT_SCAN_PROGRESS: &str = "scan-progress";
 const MAX_EVENT_LOG_LINES: usize = 30;
+const EMIT_INTERVAL_MS: u64 = 200;
+const MSG_LOADING_DB: &str = "Cargando base de firmas en memoria (puede tardar unos segundos)...";
+const MSG_SCANNING: &str = "Analizando archivos...";
 const ESTIMATE_MAX_FILES: u64 = 50_000;
 const ESTIMATE_TIMEOUT_MS: u64 = 700;
 
@@ -316,6 +319,33 @@ fn estimate_files_bounded(targets: &[PathBuf]) -> u64 {
     count
 }
 
+/// Detecta `clamdscan` y un demonio `clamd` activo (`clamdscan --ping 1`). Solo Linux.
+async fn detect_clamd_engine(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let path = updater::resolve_binary(app, "clamdscan")?;
+        let mut ping = updater::new_tokio_command(&path);
+        ping.args(["--ping", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(4), ping.status()).await {
+            Ok(Ok(status)) if status.success() => Some(path),
+            _ => None,
+        }
+    }
+}
+
+fn is_inside_dir(path: &str, dir: &std::path::Path) -> bool {
+    std::path::Path::new(path).starts_with(dir)
+}
+
 fn emit_scan_event(app: &AppHandle, event: &ScanProgressEvent) {
     let _ = app.emit(EVENT_SCAN_PROGRESS, event);
 }
@@ -398,26 +428,83 @@ pub async fn start_scan_with_hooks(
 
     state.cancelled.store(false, Ordering::SeqCst);
 
-    let mut cmd = updater::new_tokio_command(&clamscan_path);
-    #[cfg(target_os = "windows")]
-    if let Some(parent) = clamscan_path.parent() {
-        cmd.current_dir(parent);
-        let certs_dir = parent.join("certs");
-        if certs_dir.is_dir() {
-            cmd.env("CVD_CERTS_DIR", certs_dir);
+    // Motor ultrarrápido opcional (Linux): clamdscan + demonio clamd activo.
+    let clamd_path = detect_clamd_engine(app).await;
+    let use_clamd = clamd_path.is_some();
+    let engine_label = if use_clamd { "clamdscan" } else { "clamscan" };
+
+    let mut cmd;
+    if let Some(clamdscan) = clamd_path {
+        cmd = updater::new_tokio_command(&clamdscan);
+        cmd.arg("--multiscan").arg("--fdpass");
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(nice_path) = updater::resolve_binary(app, "nice") {
+                cmd = updater::new_tokio_command(&nice_path);
+                cmd.arg("-n").arg("10").arg(&clamscan_path);
+            } else {
+                cmd = updater::new_tokio_command(&clamscan_path);
+            }
         }
-    }
-    let db_arg = format!("--database={}", db_dir.display());
-    cmd.arg(&db_arg).arg("--recursive");
+        #[cfg(target_os = "windows")]
+        {
+            cmd = updater::new_tokio_command(&clamscan_path);
+            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+            cmd.creation_flags(0x0800_4000);
+            if let Some(parent) = clamscan_path.parent() {
+                cmd.current_dir(parent);
+                let certs_dir = parent.join("certs");
+                if certs_dir.is_dir() {
+                    cmd.env("CVD_CERTS_DIR", certs_dir);
+                }
+            }
+        }
 
-    // Excluimos siempre el directorio de cuarentena .dtvq para no re-escanear archivos aislados.
-    let q_regex = format!("^{}(/|$)", escape_posix_regex(&q_dir.to_string_lossy()));
-    cmd.arg(format!("--exclude-dir={q_regex}"));
+        let db_arg = format!("--database={}", db_dir.display());
+        cmd.arg(&db_arg).arg("--recursive");
 
-    #[cfg(not(target_os = "windows"))]
-    if mode == ScanMode::Full {
-        for excluded in ["^/proc(/|$)", "^/sys(/|$)", "^/dev(/|$)", "^/run(/|$)"] {
-            cmd.arg(format!("--exclude-dir={excluded}"));
+        // Excluimos siempre el directorio de cuarentena .dtvq para no re-escanear archivos aislados.
+        let q_regex = format!("^{}(/|$)", escape_posix_regex(&q_dir.to_string_lossy()));
+        cmd.arg(format!("--exclude-dir={q_regex}"));
+
+        match mode {
+            ScanMode::Quick => {
+                cmd.args([
+                    "--max-filesize=50M",
+                    "--max-scansize=150M",
+                    "--max-recursion=12",
+                    "--max-files=5000",
+                ]);
+            }
+            ScanMode::Full => {
+                cmd.args(["--max-filesize=100M", "--max-scansize=300M", "--max-recursion=16"]);
+            }
+            ScanMode::Custom => {
+                cmd.args(["--max-filesize=100M", "--max-scansize=300M", "--max-recursion=16"]);
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            cmd.arg("--cross-fs=no");
+            if mode == ScanMode::Full {
+                for excluded in [
+                    "^/proc(/|$)",
+                    "^/sys(/|$)",
+                    "^/dev(/|$)",
+                    "^/run(/|$)",
+                    "^/snap(/|$)",
+                ] {
+                    cmd.arg(format!("--exclude-dir={excluded}"));
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if mode == ScanMode::Full {
+            for name in ["pagefile.sys", "hiberfil.sys", "swapfile.sys"] {
+                cmd.arg(format!("--exclude=(^|[\\\\/]){}$", name.replace('.', "\\.")));
+            }
         }
     }
 
@@ -449,6 +536,7 @@ pub async fn start_scan_with_hooks(
     let active_child = Arc::clone(&state.active_child);
     let cancelled_flag = Arc::clone(&state.cancelled);
     let running_flag = Arc::clone(&state.running);
+    let q_dir_scan = q_dir.clone();
 
     let targets_desc = targets
         .iter()
@@ -480,10 +568,10 @@ pub async fn start_scan_with_hooks(
                 progress: 3,
                 scanned_files: 0,
                 total_estimated_files: 0,
-                current_file: "Preparando análisis...".to_string(),
+                current_file: if use_clamd { MSG_SCANNING.to_string() } else { MSG_LOADING_DB.to_string() },
                 threats_found: 0,
                 log_lines: vec![format!(
-                    "[{start_time_str}] clamscan --database=\"{}\" --recursive {targets_desc}",
+                    "[{start_time_str}] {engine_label} (db: {}) {targets_desc}",
                     db_dir.display()
                 )],
                 quarantined_items: Vec::new(),
@@ -512,7 +600,8 @@ pub async fn start_scan_with_hooks(
         let mut summary_scanned: Option<u64> = None;
         let mut summary_infected: Option<u32> = None;
         let mut threats_found: u32 = 0;
-        let mut current_file = "Analizando archivos...".to_string();
+        let mut current_file = if use_clamd { MSG_SCANNING.to_string() } else { MSG_LOADING_DB.to_string() };
+        let mut first_file_seen = false;
         let mut pending_logs: Vec<String> = Vec::new();
         let mut pending_quarantine: Vec<QuarantineItem> = Vec::new();
         let mut stderr_lines: Vec<String> = Vec::new();
@@ -546,7 +635,11 @@ pub async fn start_scan_with_hooks(
                     }
                 }
                 StreamItem::Stdout(line) => match parse_clamscan_line(&line) {
+                    ClamLine::ThreatFound { path, .. } if is_inside_dir(&path, &q_dir_scan) => {
+                        scanned_files += 1;
+                    }
                     ClamLine::ThreatFound { path, threat } => {
+                        first_file_seen = true;
                         scanned_files += 1;
                         threats_found += 1;
                         current_file = path.clone();
@@ -600,6 +693,10 @@ pub async fn start_scan_with_hooks(
                     ClamLine::ScannedFile { path } => {
                         scanned_files += 1;
                         current_file = path;
+                        if !first_file_seen {
+                            first_file_seen = true;
+                            force_emit = true;
+                        }
                     }
                     ClamLine::SummaryScanned(n) => {
                         summary_scanned = Some(n);
@@ -629,7 +726,7 @@ pub async fn start_scan_with_hooks(
                 },
             }
 
-            if force_emit || last_emit.elapsed() >= Duration::from_millis(110) {
+            if force_emit || last_emit.elapsed() >= Duration::from_millis(EMIT_INTERVAL_MS) {
                 let progress = compute_progress(scanned_files, total_estimated);
                 if let Some(ptx) = &progress_tx {
                     let _ = ptx.try_send(progress);

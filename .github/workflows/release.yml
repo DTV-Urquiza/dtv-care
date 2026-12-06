@@ -99,9 +99,10 @@ jobs:
             Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla*).
 
             ### Novedades destacadas en v__VERSION__
-            - **ClamAV reparado en Linux/Fedora y Windows:** configuración automática de `freshclam.conf`, dependencia `clamav-freshclam` en `.rpm`/`.deb`, respaldo de lectura en `/var/lib/clamav` y manejo exacto de códigos de salida en `clamscan` (incluyendo verificación EICAR).
-            - **Logo oficial de DTV Urquiza S.L.** e interfaz renovada en modo oscuro y claro.
-            - **Pantalla de Acuerdo de Licencia (GNU GPLv3) y Privacidad 100 % Local** obligatoria en la primera apertura y consultable desde Ajustes.
+            - **Actualizador sin falsos positivos:** parseo estricto por gestor (`dnf`/`dnf5` con `LC_ALL=C`, `apt`, `flatpak`, `winget`) y eliminación completa de datos simulados.
+            - **Permisos mínimos en S.M.A.R.T.:** DTV Care corre siempre como usuario normal; solo `smartctl` solicita elevación puntual bajo demanda en una única petición (`pkexec` en Linux / UAC en Windows) con caché de sesión.
+            - **Más velocidad y menor consumo:** arranque instantáneo sin comandos pesados, Revisión Completa en paralelo, `sysinfo` sin carga de procesos, polling cada 4 s pausado en segundo plano y búfer de 200 líneas.
+            - **ClamAV optimizado:** eventos IPC limitados a 200 ms, soporte `clamdscan --multiscan --fdpass` en Linux, límites de tamaño/recursión, `--cross-fs=no` y baja prioridad de CPU.
 
             ### Instaladores automáticos (sin terminal)
             - **Windows (x64):** Instaladores `.msi` y `.exe` (NSIS) todo-en-uno con los binarios portátiles de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`** integrados.

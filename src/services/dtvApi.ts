@@ -176,14 +176,17 @@ export async function getSystemMetrics(): Promise<SystemMetrics> {
   return tauriInvoke<SystemMetrics>("get_system_metrics");
 }
 
-/** Obtiene diagnóstico S.M.A.R.T. con `smartctl` o datos básicos si faltan permisos. */
-export async function getSmartHealth(): Promise<SmartReport> {
-  return tauriInvoke<SmartReport>("get_smart_health");
+/** Última lectura S.M.A.R.T. guardada en memoria (sin ejecutar `smartctl` ni pedir permisos). */
+export async function getCachedSmartReport(): Promise<SmartReport | null> {
+  return tauriInvoke<SmartReport | null>("get_cached_smart_report");
 }
 
-/** Solicita relanzar DTV Care con privilegios elevados (UAC o pkexec). */
-export async function relaunchElevated(): Promise<void> {
-  return tauriInvoke<void>("relaunch_elevated");
+/**
+ * Lee S.M.A.R.T. bajo demanda. Con `refresh = false` reutiliza la caché de sesión; con `true` vuelve a leer
+ * (elevando solo `smartctl`, en una única petición, si hace falta).
+ */
+export async function getSmartHealth(refresh = false): Promise<SmartReport> {
+  return tauriInvoke<SmartReport>("get_smart_health", { refresh });
 }
 
 /** Analiza espacio recuperable de forma segura (paso 1 sin borrar nada). */

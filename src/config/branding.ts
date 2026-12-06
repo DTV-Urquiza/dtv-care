@@ -20,7 +20,7 @@ export interface BrandingConfig {
 export const BRANDING: BrandingConfig = Object.freeze({
   appName: "DTV Care",
   subtitle: "Antivirus y Mantenimiento Inteligente",
-  version: "1.1.0",
+  version: "1.2.0",
   identifier: "com.dtvurquiza.dtvcare",
   company: "DTV Urquiza S.L.",
   author: "José Guerrero — DTV Urquiza S.L.",
