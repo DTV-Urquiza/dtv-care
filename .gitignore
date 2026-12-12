@@ -14,6 +14,9 @@ src-tauri/resources/bin/*
 # Borrador local de documentación para GitHub Wiki
 wiki-draft/
 
+# Configuración privada con credenciales de BD de integración web
+web-integration/api/config.php
+
 # Archivos locales y sistema
 *.local
 .DS_Store

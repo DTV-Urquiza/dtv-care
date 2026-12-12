@@ -1,0 +1,30 @@
+# Reglas Apache para cPanel / Hostinet (/api/dtv-care/)
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Imprescindible en PHP-FPM / FastCGI para conservar la cabecera Authorization: Bearer
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+    # Bloquear acceso web directo a archivos sensibles de configuración
+    RewriteRule ^config(\.example)?\.php$ - [F,L]
+
+    # Rutas limpias compatibles con DTV Care v2.0.0:
+    # POST /api/dtv-care/auth/google
+    # POST /api/dtv-care/auth/generate-link-code
+    # POST /api/dtv-care/auth/link-code
+    # POST /api/dtv-care/auth/sync
+    # POST /api/dtv-care/auth/unlink
+    RewriteRule ^auth/([a-z-]+)$ dtv-care-auth.php?action=$1 [QSA,L]
+
+    # POST / GET /api/dtv-care/reports
+    RewriteRule ^reports/?$ dtv-care-reports.php [QSA,L]
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+</IfModule>
