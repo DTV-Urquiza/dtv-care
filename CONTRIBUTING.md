@@ -96,3 +96,11 @@ cargo test
 ---
 
 ¿Dudas técnicas? Abre un *Issue* o contacta con **DTV Urquiza S.L.** en [https://dtvurquiza.com](https://dtvurquiza.com).
+
+## Novedades de v2.0.0 para colaboradores
+
+- **Dependencias nuevas:** `notify`, `keyring`, `aes-gcm`, `reqwest` (con `native-tls`, sin `aws-lc-sys`) y `tauri-plugin-autostart`. En Linux necesitas además `pkg-config` y las cabeceras de `libssl`.
+- **Módulos nuevos:** `realtime_shield.rs`, `startup_manager.rs`, `network_diag.rs` y `auth.rs`; cada uno incluye pruebas unitarias (`cargo test`).
+- **Google OAuth:** define `DTV_GOOGLE_CLIENT_ID` al compilar (o pega un Client ID en Ajustes → Cuenta). Nunca subas credenciales: `web-integration/api/config.php` está en `.gitignore`.
+- **Interfaz:** el tema por defecto es `light`; comprueba siempre tus cambios en Claro y Oscuro.
+- **Web:** el kit PHP no tiene pruebas automáticas; sigue `web-integration/SETUP_GOOGLE_DTV_WEB.md` para validarlo con `curl`.

@@ -3,6 +3,24 @@
 Todos los cambios relevantes de **DTV Care** se documentan en este archivo.
 El formato sigue la especificación [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto utiliza [Versionado Semántico (SemVer)](https://semver.org/lang/es/).
 
+## [2.0.0] - 2026-12-12
+
+### Añadido
+- **Escudo en Tiempo Real (`realtime_shield.rs`):** vigilancia por eventos del sistema (`notify`, sin polling) de Descargas, Escritorio, carpetas adicionales y unidades USB recién conectadas. Ignora descargas incompletas (`.crdownload`, `.part`, `.tmp`, `.download`), archivos de más de 50 MB y las **Exclusiones** del usuario; *debounce* de 1,5 s y cola asíncrona única con `clamdscan --fdpass` (si `clamd` responde a `--ping 1`) o `clamscan` con baja prioridad. Notificación nativa, evento a la interfaz, historial y acción configurable: **cuarentena `.dtvq`** (por defecto) o **solo avisar**. Estadísticas en vivo. Nunca modifica Windows Security Center ni Defender.
+- **Inicio automático (`tauri-plugin-autostart`)** y ajuste *Iniciar minimizado*: arranque silencioso con `--minimized` en la bandeja, con menú de estado del Escudo, Abrir, Revisión Rápida, Pausar/Reanudar y Salir.
+- **Programas al inicio (`startup_manager.rs`):** lectura y activación/desactivación de entradas de usuario (`HKCU\...\Run`, carpeta Inicio y `StartupApproved` en Windows; `~/.config/autostart/*.desktop` con `Hidden` en Linux) sin tocar entradas críticas.
+- **Diagnóstico completo de red (`network_diag.rs`):** Internet, latencia (Cloudflare, Google, `dtvurquiza.com`), DNS, IP local, puerta de enlace e interfaces, con semáforo *Óptima / Lenta / Sin conexión* y consejos en español.
+- **Auditoría de seguridad y Puntuación de Protección 0–100 (`health.rs`):** firewall, Windows Defender (solo lectura), Escudo en Tiempo Real, antigüedad de firmas y último análisis, con acciones rápidas.
+- **Cuenta de Google opcional (`auth.rs`):** OAuth 2.0 + PKCE con callback `127.0.0.1`, vinculación con `dtvurquiza.com` (también por código de 6 dígitos), sesión en `keyring` con bóveda local AES-256-GCM de respaldo, cierre de sesión, desvinculación y envío del informe técnico.
+- **Kit `web-integration/`:** `schema.sql`, `api/dtv-care-auth.php`, `api/dtv-care-reports.php` y `SETUP_GOOGLE_DTV_WEB.md`.
+- Limpieza Segura: categoría de **cachés de instaladores/paquetes** y contadores históricos de espacio liberado (`storage.rs`).
+- Informe técnico `.txt` enriquecido con Puntuación de Protección, Escudo, red, programas al inicio y estado de la cuenta (sin tokens ni contraseñas).
+
+### Cambiado
+- **Modo Claro por defecto** con selector Claro / Oscuro / Seguir al sistema.
+- Rediseño de **Inicio**, **Antivirus**, **Doctor PC** (5 pestañas) y **Ajustes** (4 pestañas).
+- EULA y Política de Privacidad `v2.0.0`: la protección se procesa 100 % en local; iniciar sesión es opcional.
+
 ## [1.2.0] - 2026-12-06
 
 ### Corregido

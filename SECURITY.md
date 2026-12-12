@@ -52,7 +52,19 @@ Cuando `clamscan` detecta una amenaza (o el usuario aísla manualmente un archiv
 
 ---
 
-## 5. Cómo reportar una vulnerabilidad
+## 5. Escudo en Tiempo Real, cuenta opcional y exclusiones (v2.0.0)
+
+- **Escudo en Tiempo Real:** se basa en eventos del sistema (`notify`) y analiza solo archivos nuevos o modificados en Descargas, Escritorio, carpetas elegidas por el usuario y unidades USB. Todo el análisis se hace **en local** con ClamAV; ningún archivo ni ruta sale del equipo. Usa una cola única (nunca varios `clamscan` a la vez) y baja prioridad de CPU.
+- **Coexistencia con Windows Defender:** DTV Care no desactiva ni modifica Defender ni el Centro de seguridad de Windows. La auditoría de seguridad solo **lee** su estado.
+- **Exclusiones:** las rutas y extensiones excluidas por el usuario se ignoran tanto en el Escudo como en los análisis manuales. Se guardan en `settings.json`; añade solo lo que conozcas y no excluyas carpetas de descargas.
+- **Acción ante amenazas:** cuarentena `.dtvq` automática (reversible) o solo aviso.
+- **Cuenta de Google (opcional):** OAuth 2.0 con **PKCE** y callback efímero en `http://127.0.0.1:<puerto>/auth/callback` (valida `state`, se cierra tras un uso). Los tokens se guardan en el **llavero del sistema** (`keyring`); si no existe, en una bóveda local cifrada con AES-256-GCM. Nunca se escriben en `settings.json`, logs ni en el informe técnico.
+- **Servidor web (`web-integration/`):** verifica el `id_token` de Google, usa PDO con sentencias preparadas, CORS restringido y las credenciales viven solo en `config.php` (excluido de Git).
+- **Programas al inicio:** solo se gestionan entradas del usuario; las entradas protegidas del sistema se muestran en solo lectura.
+
+---
+
+## 6. Cómo reportar una vulnerabilidad
 
 Si descubres una vulnerabilidad de seguridad en DTV Care (escalada de privilegios, inyección de comandos, evasión de rutas prohibidas o fallo en cuarentena):
 

@@ -44,7 +44,8 @@ jobs:
             file \
             libssl-dev \
             libgtk-3-dev \
-            libxdo-dev
+            libxdo-dev \
+            pkg-config
 
       - name: Configurar Node.js
         uses: actions/setup-node@v4
@@ -90,26 +91,25 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DTV_GOOGLE_CLIENT_ID: ${{ secrets.DTV_GOOGLE_CLIENT_ID }}
         with:
           tagName: v__VERSION__
-          releaseName: 'DTV Care v__VERSION__'
+          releaseName: 'v__VERSION__ — DTV Care (Escudo en Tiempo Real, Cuenta DTV y Doctor PC Pro)'
           releaseBody: |
-            ## DTV Care v__VERSION__ — Antivirus y Mantenimiento Inteligente
+            ## DTV Care v__VERSION__ — Escudo en Tiempo Real, Cuenta DTV y Doctor PC Pro
 
             Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla*).
 
-            ### Novedades destacadas en v__VERSION__
-            - **Actualizador sin falsos positivos:** parseo estricto por gestor (`dnf`/`dnf5` con `LC_ALL=C`, `apt`, `flatpak`, `winget`) y eliminación completa de datos simulados.
-            - **Permisos mínimos en S.M.A.R.T.:** DTV Care corre siempre como usuario normal; solo `smartctl` solicita elevación puntual bajo demanda en una única petición (`pkexec` en Linux / UAC en Windows) con caché de sesión.
-            - **Más velocidad y menor consumo:** arranque instantáneo sin comandos pesados, Revisión Completa en paralelo, `sysinfo` sin carga de procesos, polling cada 4 s pausado en segundo plano y búfer de 200 líneas.
-            - **ClamAV optimizado:** eventos IPC limitados a 200 ms, soporte `clamdscan --multiscan --fdpass` en Linux, límites de tamaño/recursión, `--cross-fs=no` y baja prioridad de CPU.
+            ### Novedades destacadas
+            - **Escudo en Tiempo Real:** vigila Descargas, Escritorio, carpetas propias y unidades USB mediante eventos del sistema (sin polling), con cola única, `clamdscan` si el demonio está activo, notificación inmediata y cuarentena `.dtvq` automática (o solo avisar). Todo se procesa 100 % en local y convive con Windows Defender sin modificarlo.
+            - **Inicio automático y bandeja del sistema:** arranque silencioso con `--minimized` y menú con estado del Escudo, Abrir, Revisión Rápida, Pausar/Reanudar y Salir.
+            - **Doctor PC Pro:** Programas al inicio, Diagnóstico de red (Óptima / Lenta / Sin conexión), Auditoría de seguridad con Puntuación de Protección 0–100, caché de instaladores en Limpieza Segura y contador histórico de espacio liberado.
+            - **Cuenta de Google opcional (OAuth 2.0 + PKCE)** vinculada con `dtvurquiza.com`, tokens en el llavero del sistema y envío del informe técnico a tu cuenta. Incluye el kit `web-integration/` (SQL + PHP + guía).
+            - **Modo Claro por defecto** con opción Oscuro y Seguir al sistema, Ajustes en pestañas y EULA/Privacidad v2.0.0.
 
-            ### Instaladores automáticos (sin terminal)
-            - **Windows (x64):** Instaladores `.msi` y `.exe` (NSIS) todo-en-uno con los binarios portátiles de **ClamAV** (`clamscan.exe`, `freshclam.exe` + DLLs) y **`smartctl.exe`** integrados.
-            - **Linux (x64):**
-              - Paquete `.deb` (Debian/Ubuntu/Mint) con dependencias automáticas `clamav`, `clamav-freshclam` y `smartmontools` al instalar con doble clic.
-              - Binario portátil `.AppImage` con botón gráfico **"Instalar componentes automáticamente"** en Inicio (sin terminal, vía `pkexec`).
-            - **Primera apertura segura:** Tras aceptar el acuerdo de licencia y privacidad local, DTV Care descarga automáticamente las firmas antivirus iniciales mostrando su progreso en Inicio.
+            ### Instaladores
+            - **Windows (x64):** `.msi` y `.exe` (NSIS) con ClamAV portátil y `smartctl.exe` integrados.
+            - **Linux (x64):** `.deb` y `.AppImage` (el `.rpm` para Fedora se genera en local).
 
             Consulta la [documentación y Wiki del proyecto](https://github.com/DTV-Urquiza/dtv-care/wiki) o contacta con soporte técnico en [dtvurquiza.com](https://dtvurquiza.com).
           releaseDraft: false
