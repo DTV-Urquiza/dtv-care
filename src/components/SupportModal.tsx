@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  CloudUpload,
   ExternalLink,
   FileText,
   Globe,
@@ -19,25 +20,41 @@ import {
   generateTechnicianReport,
   isTauriRuntime,
   openExternalUrl,
+  sendReportToDtvAccount,
   type TechnicianReportInput,
 } from "../services/dtvApi";
+import type { AccountStatus } from "../types";
 
 interface SupportModalProps {
   open: boolean;
   onClose: () => void;
   reportData: TechnicianReportInput;
+  accountStatus: AccountStatus | null;
+  onOpenAccountTab: () => void;
 }
 
-/** Panel modal de soporte técnico presencial/remoto con datos del taller en Sevilla. */
-export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
+/** Panel modal de soporte técnico presencial/remoto con exportación `.txt` y envío directo a cuenta DTV. */
+export function SupportModal({
+  open,
+  onClose,
+  reportData,
+  accountStatus,
+  onOpenAccountTab,
+}: SupportModalProps) {
   const [exportedFile, setExportedFile] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+
+  const [sendingCloud, setSendingCloud] = useState(false);
+  const [cloudResult, setCloudResult] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       setExportedFile(null);
       setExportError(null);
+      setCloudResult(null);
+      setCloudError(null);
       return;
     }
     const handleKey = (e: KeyboardEvent) => {
@@ -76,6 +93,24 @@ export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
     setExportedFile(fileName);
   };
 
+  const handleSendToAccount = async () => {
+    setCloudError(null);
+    setCloudResult(null);
+    if (!isTauriRuntime()) {
+      setCloudError("Disponible solo dentro de la aplicación de escritorio DTV Care.");
+      return;
+    }
+    setSendingCloud(true);
+    try {
+      const res = await sendReportToDtvAccount();
+      setCloudResult(res.message);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingCloud(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
@@ -93,7 +128,7 @@ export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
             <img
               src={logoUrl}
               alt={BRANDING.company}
-              className="h-12 w-12 shrink-0 rounded-xl border border-slate-200/80 bg-white object-contain p-0.5 shadow-sm dark:border-slate-700"
+              className="h-12 w-12 shrink-0 rounded-xl border border-slate-200 bg-white object-contain p-0.5 shadow-xs dark:border-slate-700"
             />
             <div>
               <h2
@@ -174,11 +209,42 @@ export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
           </button>
         </div>
 
+        {/* Enviar informe a cuenta DTV Urquiza (si vinculada) */}
+        {accountStatus?.linked ? (
+          <button
+            type="button"
+            disabled={sendingCloud}
+            onClick={() => void handleSendToAccount()}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+          >
+            {sendingCloud ? (
+              <RefreshCw className="h-4 w-4 animate-spin" />
+            ) : (
+              <CloudUpload className="h-4 w-4" />
+            )}
+            {sendingCloud
+              ? "Enviando a tu cuenta..."
+              : "Enviar informe técnico a mi cuenta DTV Urquiza"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenAccountTab();
+            }}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <CloudUpload className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            Vincula tu cuenta en Ajustes para enviar informes directos a dtvurquiza.com
+          </button>
+        )}
+
         <button
           type="button"
           disabled={exporting}
           onClick={handleExportReport}
-          className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm font-semibold text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+          className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm font-semibold text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
         >
           {exporting ? (
             <RefreshCw className="h-4 w-4 animate-spin" />
@@ -187,6 +253,20 @@ export function SupportModal({ open, onClose, reportData }: SupportModalProps) {
           )}
           {exporting ? "Generando informe..." : "Exportar Informe para el Técnico (.txt)"}
         </button>
+
+        {cloudResult && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{cloudResult}</span>
+          </div>
+        )}
+
+        {cloudError && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{cloudError}</span>
+          </div>
+        )}
 
         {exportedFile && (
           <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">

@@ -27,6 +27,7 @@ import type {
   FreshclamUiState,
   ScanMode,
   ScanState,
+  RealtimeShieldStatus,
   SecurityOverview,
 } from "../types";
 
@@ -40,6 +41,9 @@ interface AntivirusViewProps {
   onAddCustomPaths: (paths: string[]) => void;
   onRemoveCustomPath: (path: string) => void;
   onClearCustomPaths: () => void;
+  realtimeStatus: RealtimeShieldStatus | null;
+  onToggleRealtimeShield: () => void;
+  onOpenRealtimeSettings: () => void;
 }
 
 const MODE_LABELS: Record<ScanMode, string> = {
@@ -59,6 +63,9 @@ export function AntivirusView({
   onAddCustomPaths,
   onRemoveCustomPath,
   onClearCustomPaths,
+  realtimeStatus,
+  onToggleRealtimeShield,
+  onOpenRealtimeSettings,
 }: AntivirusViewProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [selectedMode, setSelectedMode] = useState<ScanMode>("quick");
@@ -164,6 +171,60 @@ export function AntivirusView({
 
   return (
     <div className="space-y-6">
+      {/* Escudo en Tiempo Real */}
+      <section className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-white p-6 shadow-xs dark:border-emerald-900/50 dark:from-emerald-950/30 dark:to-slate-900/80">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+              <ShieldCheck className="h-6 w-6" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Escudo en Tiempo Real</h2>
+                <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${realtimeStatus?.enabled ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-amber-500/15 text-amber-700 dark:text-amber-300"}`}>
+                  {realtimeStatus?.enabled ? "Activo" : "Pausado"}
+                </span>
+              </div>
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+                Analiza al instante descargas, escritorio, carpetas elegidas y unidades USB. Todo se procesa en local.
+                {realtimeStatus ? ` Motor: ${realtimeStatus.engine}. Acción: ${realtimeStatus.actionMode === "quarantine" ? "cuarentena automática" : "solo avisar"}.` : ""}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onOpenRealtimeSettings} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800">
+              Configurar
+            </button>
+            <button type="button" onClick={onToggleRealtimeShield} className="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-500">
+              {realtimeStatus?.enabled ? "Pausar" : "Activar"}
+            </button>
+          </div>
+        </div>
+        {realtimeStatus && (
+          <>
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                <p className="text-xs text-slate-500">Archivos protegidos hoy</p>
+                <p className="text-2xl font-bold text-slate-900 dark:text-slate-100">{realtimeStatus.filesProtectedToday}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                <p className="text-xs text-slate-500">Amenazas bloqueadas (hoy / total)</p>
+                <p className="text-2xl font-bold text-slate-900 dark:text-slate-100">{realtimeStatus.threatsBlockedToday} / {realtimeStatus.threatsBlockedTotal}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                <p className="text-xs text-slate-500">Último archivo analizado</p>
+                <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-200" title={realtimeStatus.lastScannedFile ?? ""}>{realtimeStatus.lastScannedFile ?? "Aún ninguno"}</p>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[...realtimeStatus.watchedFolders, ...realtimeStatus.usbWatchedFolders].map((f) => (
+                <span key={f} className="max-w-full truncate rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300" title={f}>{f}</span>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+
       {/* Cabecera de estado de firmas y botón freshclam */}
       <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">

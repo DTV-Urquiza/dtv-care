@@ -1,5 +1,5 @@
 /**
- * Configuración corporativa y metadatos de marca de DTV Care.
+ * Configuración corporativa, metadatos de marca y URLs web de DTV Care.
  * Única fuente de verdad en el frontend.
  */
 export interface BrandingConfig {
@@ -15,12 +15,22 @@ export interface BrandingConfig {
   readonly whatsapp: string;
   readonly repository: string;
   readonly license: string;
+  readonly dtvApiBaseUrl: string;
+  readonly dtvLinkPortalUrl: string;
+  readonly googleClientId: string;
 }
+
+const envApiBase =
+  (import.meta.env.VITE_DTV_API_BASE_URL as string | undefined)?.trim() ||
+  "https://dtvurquiza.com";
+
+const envGoogleClientId =
+  (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim() || "";
 
 export const BRANDING: BrandingConfig = Object.freeze({
   appName: "DTV Care",
   subtitle: "Antivirus y Mantenimiento Inteligente",
-  version: "1.2.0",
+  version: "2.0.0",
   identifier: "com.dtvurquiza.dtvcare",
   company: "DTV Urquiza S.L.",
   author: "José Guerrero — DTV Urquiza S.L.",
@@ -30,4 +40,7 @@ export const BRANDING: BrandingConfig = Object.freeze({
   whatsapp: "https://wa.me/34657914376",
   repository: "https://github.com/DTV-Urquiza/dtv-care",
   license: "GNU GPLv3",
+  dtvApiBaseUrl: envApiBase,
+  dtvLinkPortalUrl: "https://dtvurquiza.com/mi-cuenta/vincular-dtv-care",
+  googleClientId: envGoogleClientId,
 } as const);

@@ -1,6 +1,5 @@
 /**
- * Tipos compartidos de la interfaz de DTV Care, preparados para enlazar
- * con los comandos IPC de Tauri en fases posteriores.
+ * Tipos compartidos de la interfaz de DTV Care v2.0.0 enlazados con los comandos IPC de Tauri v2.
  */
 
 export type NavTab =
@@ -11,9 +10,15 @@ export type NavTab =
   | "historial"
   | "ajustes";
 
-export type ThemeMode = "dark" | "light";
+export type DoctorPcTab = "smart" | "cleanup" | "updater" | "startup" | "network";
 
-/** Semáforo de estado utilizado en seguridad, salud del equipo y discos S.M.A.R.T. */
+export type SettingsTab = "account" | "realtime" | "general" | "engine";
+
+export type ThemeMode = "light" | "dark" | "system";
+
+export type RealtimeActionMode = "quarantine" | "alert";
+
+/** Semáforo de estado utilizado en seguridad, salud del equipo, red y discos S.M.A.R.T. */
 export type HealthLevel = "emerald" | "amber" | "rose";
 
 /** Estado de disponibilidad de las herramientas nativas del sistema. */
@@ -106,6 +111,152 @@ export interface SecurityOverview {
   usingSystemFallback?: boolean;
   lastScanAt: string;
   threatsBlockedCount: number;
+}
+
+/** Amenaza detectada por el Escudo en Tiempo Real. */
+export interface RealtimeThreatEvent {
+  id: string;
+  detectedAt: string;
+  filePath: string;
+  fileName: string;
+  threatName: string;
+  actionTaken: "quarantined" | "alert_only" | "quarantine_failed";
+  quarantineItem: QuarantineItem | null;
+  detail: string;
+}
+
+/** Estado en vivo del Escudo en Tiempo Real (`realtime_shield.rs`). */
+export interface RealtimeShieldStatus {
+  enabled: boolean;
+  activeWatching: boolean;
+  engine: "clamd" | "clamscan" | "unavailable";
+  actionMode: RealtimeActionMode;
+  watchedFolders: string[];
+  usbWatchedFolders: string[];
+  exclusionsCount: number;
+  filesProtectedToday: number;
+  threatsBlockedToday: number;
+  threatsBlockedTotal: number;
+  lastScannedFile: string | null;
+  lastScannedAt: string | null;
+  queueDepth: number;
+  recentEvents: RealtimeThreatEvent[];
+}
+
+/** Programa configurado en el arranque del usuario. */
+export interface StartupItem {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  source: "hkcu_run" | "startup_folder" | "xdg_autostart";
+  locationLabel: string;
+  enabled: boolean;
+  isDtvCare: boolean;
+  isProtected: boolean;
+  impactLabel: string;
+}
+
+/** Listado completo de programas al inicio del equipo. */
+export interface StartupListReport {
+  items: StartupItem[];
+  totalCount: number;
+  enabledCount: number;
+  platform: string;
+  safetyNote: string;
+}
+
+/** Resultado individual de latencia TCP en diagnóstico de red. */
+export interface LatencyTargetResult {
+  id: string;
+  name: string;
+  host: string;
+  reachable: boolean;
+  latencyMs: number | null;
+  level: HealthLevel;
+  detail: string;
+}
+
+/** Interfaz de red activa. */
+export interface NetworkInterfaceInfo {
+  name: string;
+  ipv4: string | null;
+  kind: string;
+}
+
+/** Diagnóstico completo de red. */
+export interface NetworkDiagReport {
+  level: HealthLevel;
+  statusLabel: "Óptima" | "Lenta" | "Sin conexión";
+  headline: string;
+  summary: string;
+  internetConnected: boolean;
+  dnsOk: boolean;
+  dnsResolveMs: number | null;
+  resolvedDtvIp: string | null;
+  localIp: string | null;
+  gateway: string | null;
+  activeInterfaces: NetworkInterfaceInfo[];
+  targets: LatencyTargetResult[];
+  averageLatencyMs: number | null;
+  advice: string[];
+  checkedAt: string;
+}
+
+/** Elemento individual de la auditoría de seguridad (0–100). */
+export interface SecurityAuditItem {
+  id: string;
+  title: string;
+  statusLabel: string;
+  detail: string;
+  level: HealthLevel;
+  pointsEarned: number;
+  pointsMax: number;
+  quickActionId: string | null;
+  quickActionLabel: string | null;
+}
+
+/** Informe de auditoría de seguridad y Puntuación de Protección (0–100). */
+export interface SecurityAuditReport {
+  score: number;
+  level: HealthLevel;
+  headline: string;
+  summary: string;
+  firewallStatus: string;
+  defenderStatus: string | null;
+  realtimeEnabled: boolean;
+  signaturesAgeDays: number | null;
+  lastScanDays: number | null;
+  items: SecurityAuditItem[];
+  checkedAt: string;
+}
+
+/** Estado público de la cuenta Google / `dtvurquiza.com`. */
+export interface AccountStatus {
+  linked: boolean;
+  linkedWithWeb: boolean;
+  provider: "google" | "code" | null;
+  email: string | null;
+  name: string | null;
+  avatarUrl: string | null;
+  googleSub: string | null;
+  deviceUuid: string;
+  deviceName: string;
+  linkedAt: string | null;
+  lastSyncedAt: string | null;
+  storageBackend: "keyring" | "encrypted_vault" | "none";
+  googleOauthConfigured: boolean;
+  apiBaseUrl: string;
+  linkPortalUrl: string;
+  syncNotice: string | null;
+}
+
+/** Resultado al enviar el informe técnico a `dtvurquiza.com`. */
+export interface SendReportResult {
+  sent: boolean;
+  reportId: string | null;
+  message: string;
+  sentAt: string;
 }
 
 /** Progreso de la acción principal "Revisión Completa en 1 Clic". */
@@ -240,6 +391,10 @@ export interface CleanupAnalysisReport {
   categories: CleanupCategory[];
   totalSizeMb: number;
   totalFiles: number;
+  historicalFreedMb: number;
+  historicalFreedBytes: number;
+  totalCleanupsCount: number;
+  friendlyMessage: string;
   rawLogs: string[];
 }
 
@@ -249,6 +404,10 @@ export interface CleanupExecutionReport {
   freedBytes: number;
   deletedFiles: number;
   skippedFiles: number;
+  historicalFreedMb: number;
+  historicalFreedBytes: number;
+  totalCleanupsCount: number;
+  friendlyMessage: string;
   categories: CleanupCategory[];
   rawLogs: string[];
 }
@@ -333,7 +492,9 @@ export type HistoryEntryType =
   | "cleanup"
   | "update"
   | "eicar"
-  | "one-click";
+  | "one-click"
+  | "realtime"
+  | "account";
 
 /** Entrada cronológica de eventos realizados desde DTV Care. */
 export interface HistoryEntry {
@@ -346,11 +507,22 @@ export interface HistoryEntry {
   durationLabel: string;
 }
 
-/** Preferencias persistentes de la aplicación. */
+/** Preferencias persistentes de la aplicación almacenadas en `settings.json`. */
 export interface AppSettings {
   theme: ThemeMode;
+  autoStartEnabled: boolean;
+  startMinimized: boolean;
   usbShield: boolean;
   minimizeToTray: boolean;
+  notificationsEnabled: boolean;
+  realtimeShieldEnabled: boolean;
+  realtimeAction: RealtimeActionMode;
+  realtimeWatchedDirs: string[];
+  exclusions: string[];
+  deviceName: string;
+  googleClientIdOverride: string | null;
+  totalFreedBytes: number;
+  totalCleanupsCount: number;
   eulaAccepted: boolean;
   eulaVersion: string;
   eulaAcceptedAt: string | null;

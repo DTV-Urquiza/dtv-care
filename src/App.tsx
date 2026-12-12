@@ -15,7 +15,19 @@ import {
   executeCleanup,
   exitApp,
   formatCurrentTimestamp,
+  getAccountStatus,
   getHistory,
+  getRealtimeShieldStatus,
+  getSecurityAudit,
+  listStartupItems,
+  onAuthStateChanged,
+  onRealtimeShieldStatus,
+  onRealtimeThreatDetected,
+  onTrayShieldToggled,
+  runNetworkDiagnostics,
+  setAutostartEnabled,
+  setRealtimeShieldEnabled,
+  setStartupItemEnabled,
   getSettings,
   getSmartHealth,
   getCachedSmartReport,
@@ -40,6 +52,7 @@ import {
   upgradeApps,
 } from "./services/dtvApi";
 import type {
+  AccountStatus,
   AppReleaseInfo,
   AppSettings,
   AppsScanReport,
@@ -53,6 +66,10 @@ import type {
   HealthLevel,
   HistoryEntry,
   NavTab,
+  NetworkDiagReport,
+  RealtimeShieldStatus,
+  SecurityAuditReport,
+  StartupListReport,
   OneClickCheckState,
   QuarantineItem,
   ScanMode,
@@ -63,10 +80,10 @@ import type {
   UpdatableApp,
   UsbDetectedEvent,
 } from "./types";
-import { AjustesView } from "./views/AjustesView";
+import { AjustesView, type SettingsTab } from "./views/AjustesView";
 import { AntivirusView } from "./views/AntivirusView";
 import { CuarentenaView } from "./views/CuarentenaView";
-import { DoctorPcView } from "./views/DoctorPcView";
+import { DoctorPcView, type DoctorPcTab } from "./views/DoctorPcView";
 import { HistorialView } from "./views/HistorialView";
 import { InicioView } from "./views/InicioView";
 
@@ -101,42 +118,72 @@ const TAB_HEADER: Record<NavTab, { title: string; subtitle: string }> = {
   },
 };
 
+const EMPTY_REALTIME: RealtimeShieldStatus = {
+  enabled: false,
+  activeWatching: false,
+  engine: "unavailable",
+  actionMode: "quarantine",
+  watchedFolders: [],
+  usbWatchedFolders: [],
+  exclusionsCount: 0,
+  filesProtectedToday: 0,
+  threatsBlockedToday: 0,
+  threatsBlockedTotal: 0,
+  lastScannedFile: null,
+  lastScannedAt: null,
+  queueDepth: 0,
+  recentEvents: [],
+};
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: "light",
+  autoStartEnabled: true,
+  startMinimized: true,
+  usbShield: true,
+  minimizeToTray: true,
+  notificationsEnabled: true,
+  realtimeShieldEnabled: true,
+  realtimeAction: "quarantine",
+  realtimeWatchedDirs: [],
+  exclusions: [],
+  deviceName: "",
+  googleClientIdOverride: null,
+  totalFreedBytes: 0,
+  totalCleanupsCount: 0,
+  eulaAccepted: false,
+  eulaVersion: BRANDING.version,
+  eulaAcceptedAt: null,
+};
+
+function normalizeTheme(value: unknown): ThemeMode {
+  return value === "dark" || value === "system" ? value : "light";
+}
+
+function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    theme: normalizeTheme(raw.theme),
+    realtimeAction: raw.realtimeAction === "alert" ? "alert" : "quarantine",
+    realtimeWatchedDirs: raw.realtimeWatchedDirs ?? [],
+    exclusions: raw.exclusions ?? [],
+    eulaVersion: raw.eulaVersion || BRANDING.version,
+    eulaAcceptedAt: raw.eulaAcceptedAt ?? null,
+  };
+}
+
 function loadInitialSettings(): AppSettings {
   try {
     const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
     const savedRaw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     const parsed = savedRaw ? (JSON.parse(savedRaw) as Partial<AppSettings>) : {};
-    const theme: ThemeMode =
-      savedTheme === "light" || parsed.theme === "light" ? "light" : "dark";
-    return {
-      theme,
-      usbShield: parsed.usbShield ?? true,
-      minimizeToTray: parsed.minimizeToTray ?? true,
-      eulaAccepted: parsed.eulaAccepted ?? false,
-      eulaVersion: parsed.eulaVersion ?? BRANDING.version,
-      eulaAcceptedAt: parsed.eulaAcceptedAt ?? null,
-    };
+    return normalizeSettings({
+      ...parsed,
+      theme: normalizeTheme(savedTheme ?? parsed.theme),
+    });
   } catch {
-    return {
-      theme: "dark",
-      usbShield: true,
-      minimizeToTray: true,
-      eulaAccepted: false,
-      eulaVersion: BRANDING.version,
-      eulaAcceptedAt: null,
-    };
+    return { ...DEFAULT_SETTINGS };
   }
-}
-
-function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
-  return {
-    theme: raw.theme === "light" ? "light" : "dark",
-    usbShield: raw.usbShield ?? true,
-    minimizeToTray: raw.minimizeToTray ?? true,
-    eulaAccepted: raw.eulaAccepted ?? false,
-    eulaVersion: raw.eulaVersion || BRANDING.version,
-    eulaAcceptedAt: raw.eulaAcceptedAt ?? null,
-  };
 }
 
 function appendLimitedLogs(prev: string[], incoming: string[]): string[] {
@@ -197,6 +244,16 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>("inicio");
   const [supportOpen, setSupportOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
+  const [doctorTab, setDoctorTab] = useState<DoctorPcTab>("smart");
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeShieldStatus | null>(null);
+  const [securityAudit, setSecurityAudit] = useState<SecurityAuditReport | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [accountStatus, setAccountStatus] = useState<AccountStatus | null>(null);
+  const [startupReport, setStartupReport] = useState<StartupListReport | null>(null);
+  const [startupLoading, setStartupLoading] = useState(false);
+  const [networkReport, setNetworkReport] = useState<NetworkDiagReport | null>(null);
+  const [networkLoading, setNetworkLoading] = useState(false);
   const [eulaReviewOpen, setEulaReviewOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
   const [settingsLoaded, setSettingsLoaded] = useState(!inTauri);
@@ -349,17 +406,21 @@ export function App() {
   // Sincronizar tema oscuro/claro en <html> y caché local
   useEffect(() => {
     const root = document.documentElement;
-    if (settings.theme === "dark") {
-      root.classList.add("dark");
-    } else {
-      root.classList.remove("dark");
-    }
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark =
+        settings.theme === "dark" || (settings.theme === "system" && media.matches);
+      root.classList.toggle("dark", dark);
+    };
+    apply();
+    if (settings.theme === "system") media.addEventListener("change", apply);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, settings.theme);
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // Sin acceso a almacenamiento local
     }
+    return () => media.removeEventListener("change", apply);
   }, [settings]);
 
   // Limpieza segura de temporizadores al desmontar
@@ -387,6 +448,9 @@ export function App() {
         depsRes,
         metricsRes,
         smartRes,
+        realtimeRes,
+        auditRes,
+        accountRes,
       ] = await Promise.allSettled([
         getSettings(),
         listQuarantine(),
@@ -394,6 +458,9 @@ export function App() {
         checkDependencies(),
         getSystemMetrics(),
         getCachedSmartReport(),
+        getRealtimeShieldStatus(),
+        getSecurityAudit(),
+        getAccountStatus(),
       ]);
 
       if (disposed) return;
@@ -426,6 +493,10 @@ export function App() {
       if (metricsRes.status === "fulfilled") {
         setMetrics(metricsRes.value);
       }
+
+      if (realtimeRes.status === "fulfilled") setRealtimeStatus(realtimeRes.value);
+      if (auditRes.status === "fulfilled") setSecurityAudit(auditRes.value);
+      if (accountRes.status === "fulfilled") setAccountStatus(accountRes.value);
 
       if (smartRes.status === "fulfilled" && smartRes.value) {
         const rep = smartRes.value;
@@ -618,6 +689,46 @@ export function App() {
         return;
       }
       unlisteners.push(u5);
+
+      const u6 = await onRealtimeShieldStatus((st) => {
+        if (!disposed) setRealtimeStatus(st);
+      });
+      if (disposed) {
+        u6();
+        return;
+      }
+      unlisteners.push(u6);
+
+      const u7 = await onRealtimeThreatDetected((ev) => {
+        if (disposed) return;
+        showToast(`Escudo en Tiempo Real: amenaza bloqueada (${ev.threatName}).`);
+        void getHistory().then((h) => !disposed && setHistory(h)).catch(() => {});
+        void listQuarantine().then((q) => !disposed && setQuarantine(q)).catch(() => {});
+      });
+      if (disposed) {
+        u7();
+        return;
+      }
+      unlisteners.push(u7);
+
+      const u8 = await onTrayShieldToggled(() => {
+        if (disposed) return;
+        void getRealtimeShieldStatus().then((st) => !disposed && setRealtimeStatus(st)).catch(() => {});
+      });
+      if (disposed) {
+        u8();
+        return;
+      }
+      unlisteners.push(u8);
+
+      const u9 = await onAuthStateChanged((st) => {
+        if (!disposed) setAccountStatus(st);
+      });
+      if (disposed) {
+        u9();
+        return;
+      }
+      unlisteners.push(u9);
     };
 
     const boot = async () => {
@@ -751,24 +862,111 @@ export function App() {
     }
   };
 
-  const handleToggleMinimizeToTray = () => {
-    const nextVal = !settings.minimizeToTray;
-    void persistSettingsUpdate({ ...settings, minimizeToTray: nextVal });
-    showToast(
-      nextVal
-        ? "DTV Care permanecerá en la bandeja al cerrar."
-        : "La aplicación se cerrará por completo al salir."
-    );
+  const handleUpdateSettingField = (patch: Partial<AppSettings>) => {
+    void persistSettingsUpdate({ ...settings, ...patch });
+  };
+
+  const handleToggleRealtimeShield = async () => {
+    const next = !(realtimeStatus?.enabled ?? settings.realtimeShieldEnabled);
+    if (!inTauri) {
+      setSettings((p) => ({ ...p, realtimeShieldEnabled: next }));
+      return;
+    }
+    try {
+      const st = await setRealtimeShieldEnabled(next);
+      setRealtimeStatus(st);
+      setSettings((p) => ({ ...p, realtimeShieldEnabled: next }));
+      showToast(`Escudo en Tiempo Real ${next ? "activado" : "pausado"}.`);
+    } catch (err) {
+      showToast(`No se pudo cambiar el Escudo: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleRefreshAudit = async () => {
+    if (!inTauri) return;
+    setAuditLoading(true);
+    try {
+      setSecurityAudit(await getSecurityAudit());
+    } catch (err) {
+      showToast(`No se pudo completar la auditoría: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const handleQuickAuditAction = async (actionId: string) => {
+    switch (actionId) {
+      case "enable_realtime_shield":
+        if (!realtimeStatus?.enabled) await handleToggleRealtimeShield();
+        break;
+      case "enable_usb_shield":
+        if (!settings.usbShield) handleToggleUsbShield();
+        break;
+      case "update_signatures":
+        await handleUpdateSignatures();
+        break;
+      case "install_dependencies":
+        await handleInstallMissingDependencies();
+        break;
+      case "run_quick_scan":
+        setActiveTab("antivirus");
+        await handleStartScan("quick");
+        break;
+      default:
+        break;
+    }
+    await handleRefreshAudit();
+  };
+
+  const handleRefreshStartup = async () => {
+    if (!inTauri) return;
+    setStartupLoading(true);
+    try {
+      setStartupReport(await listStartupItems());
+    } catch (err) {
+      showToast(`No se pudo leer el inicio del PC: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setStartupLoading(false);
+    }
+  };
+
+  const handleToggleStartupItem = async (id: string, enabled: boolean) => {
+    try {
+      setStartupReport(await setStartupItemEnabled(id, enabled));
+    } catch (err) {
+      showToast(`No se pudo cambiar el programa: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleRunNetworkDiag = async () => {
+    if (!inTauri) return;
+    setNetworkLoading(true);
+    try {
+      setNetworkReport(await runNetworkDiagnostics());
+    } catch (err) {
+      showToast(`Error en el diagnóstico de red: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setNetworkLoading(false);
+    }
   };
 
   const handleAcceptEula = async () => {
     const nextSettings: AppSettings = {
       ...settings,
+      autoStartEnabled: true,
+      startMinimized: true,
       eulaAccepted: true,
       eulaVersion: BRANDING.version,
       eulaAcceptedAt: formatCurrentTimestamp(),
     };
     await persistSettingsUpdate(nextSettings);
+    if (inTauri) {
+      try {
+        setSettings(normalizeSettings(await setAutostartEnabled(true)));
+      } catch {
+        // El inicio automático puede configurarse más tarde desde Ajustes
+      }
+    }
     showToast("Licencia y Política de Privacidad aceptadas.");
   };
 
@@ -1418,6 +1616,12 @@ export function App() {
         onSelectTab={setActiveTab}
         quarantineCount={quarantine.length}
         smartAlertLevel={worstSmartLevel}
+        realtimeActive={realtimeStatus?.enabled ?? false}
+        accountStatus={accountStatus}
+        onOpenAccountSettings={() => {
+          setSettingsTab("account");
+          setActiveTab("ajustes");
+        }}
         onOpenSupport={() => setSupportOpen(true)}
         onOpenPrivacy={() => setEulaReviewOpen(true)}
       />
@@ -1437,12 +1641,12 @@ export function App() {
           <button
             type="button"
             onClick={() =>
-              handleChangeTheme(settings.theme === "dark" ? "light" : "dark")
+              handleChangeTheme(document.documentElement.classList.contains("dark") ? "light" : "dark")
             }
             aria-label="Cambiar entre modo oscuro y claro"
             className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
-            {settings.theme === "dark" ? (
+            {document.documentElement.classList.contains("dark") ? (
               <>
                 <Sun className="h-4 w-4 text-amber-400" />
                 <span>Modo claro</span>
@@ -1538,6 +1742,10 @@ export function App() {
             {activeTab === "inicio" && (
               <InicioView
                 security={security}
+                securityAudit={securityAudit}
+                realtimeStatus={realtimeStatus ?? EMPTY_REALTIME}
+                onToggleRealtimeShield={handleToggleRealtimeShield}
+                onQuickAuditAction={handleQuickAuditAction}
                 dependencies={dependencies}
                 usbShield={settings.usbShield}
                 platform={platform}
@@ -1564,6 +1772,12 @@ export function App() {
                 onAddCustomPaths={handleAddCustomPaths}
                 onRemoveCustomPath={handleRemoveCustomPath}
                 onClearCustomPaths={handleClearCustomPaths}
+                realtimeStatus={realtimeStatus}
+                onToggleRealtimeShield={handleToggleRealtimeShield}
+                onOpenRealtimeSettings={() => {
+                  setSettingsTab("realtime");
+                  setActiveTab("ajustes");
+                }}
               />
             )}
 
@@ -1585,6 +1799,28 @@ export function App() {
                 onUpdateSingleApp={handleUpdateSingleApp}
                 onUpdateSelectedApps={handleUpdateSelectedApps}
                 onUpdateAllApps={handleUpdateAllApps}
+                historicalFreedMb={settings.totalFreedBytes / (1024 * 1024)}
+                totalCleanupsCount={settings.totalCleanupsCount}
+                startupReport={startupReport}
+                startupLoading={startupLoading}
+                onRefreshStartup={handleRefreshStartup}
+                onToggleStartupItem={handleToggleStartupItem}
+                networkReport={networkReport}
+                networkLoading={networkLoading}
+                onRunNetworkDiag={handleRunNetworkDiag}
+                securityAudit={securityAudit}
+                auditLoading={auditLoading}
+                onRefreshAudit={handleRefreshAudit}
+                onQuickAuditAction={handleQuickAuditAction}
+                activeSubTab={doctorTab}
+                onChangeSubTab={(t) => {
+                  setDoctorTab(t);
+                  if (t === "startup" && !startupReport) void handleRefreshStartup();
+                  if (t === "network") {
+                    if (!networkReport) void handleRunNetworkDiag();
+                    if (!securityAudit) void handleRefreshAudit();
+                  }
+                }}
               />
             )}
 
@@ -1602,9 +1838,17 @@ export function App() {
               <AjustesView
                 settings={settings}
                 appRelease={appRelease}
+                accountStatus={accountStatus}
+                realtimeStatus={realtimeStatus}
+                activeSubTab={settingsTab}
+                onChangeSubTab={setSettingsTab}
                 onChangeTheme={handleChangeTheme}
+                onSettingsChanged={(st) => setSettings(normalizeSettings(st))}
+                onAccountChanged={setAccountStatus}
+                onUpdateSettingField={handleUpdateSettingField}
                 onToggleUsbShield={handleToggleUsbShield}
-                onToggleMinimizeToTray={handleToggleMinimizeToTray}
+                onToggleRealtimeShield={handleToggleRealtimeShield}
+                onUpdateSignatures={handleUpdateSignatures}
                 onCheckAppRelease={handleCheckAppRelease}
                 onRunEicarTest={handleRunEicarTest}
                 onOpenEulaReview={() => setEulaReviewOpen(true)}
@@ -1635,6 +1879,17 @@ export function App() {
           quarantine,
           history,
           usbShield: settings.usbShield,
+          securityAudit,
+          realtimeStatus,
+          networkReport,
+          startupReport,
+          accountStatus,
+        }}
+        accountStatus={accountStatus}
+        onOpenAccountTab={() => {
+          setSupportOpen(false);
+          setSettingsTab("account");
+          setActiveTab("ajustes");
         }}
       />
 

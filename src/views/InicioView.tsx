@@ -2,16 +2,19 @@ import { useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Cpu,
   Download,
   HardDrive,
   MemoryStick,
   RefreshCw,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Usb,
+  Zap,
 } from "lucide-react";
 import { TrafficBadge } from "../components/TrafficBadge";
 import type {
@@ -20,12 +23,16 @@ import type {
   HealthLevel,
   NavTab,
   OneClickCheckState,
+  RealtimeShieldStatus,
+  SecurityAuditReport,
   SecurityOverview,
 } from "../types";
 import { useMetrics } from "../state/telemetry";
 
 interface InicioViewProps {
   security: SecurityOverview;
+  securityAudit: SecurityAuditReport | null;
+  realtimeStatus: RealtimeShieldStatus;
   dependencies: DependencyStatus[];
   usbShield: boolean;
   platform: string;
@@ -33,6 +40,8 @@ interface InicioViewProps {
   installingDeps: boolean;
   oneClickState: OneClickCheckState;
   onRunOneClickCheck: () => void;
+  onToggleRealtimeShield: () => void;
+  onQuickAuditAction: (actionId: string) => Promise<void> | void;
   onRecheckDependencies: () => Promise<void> | void;
   onInstallMissingDependencies: () => Promise<void> | void;
   onUpdateSignatures: () => Promise<void> | void;
@@ -42,34 +51,80 @@ interface InicioViewProps {
 
 const LEVEL_STYLES: Record<
   HealthLevel,
-  { border: string; iconBg: string; label: string; heroGradient: string }
+  { border: string; iconBg: string; label: string; heroBg: string; ringStroke: string }
 > = {
   emerald: {
-    border: "border-emerald-500/30",
-    iconBg: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+    border: "border-emerald-200 dark:border-emerald-500/30",
+    iconBg: "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400",
     label: "Protección activa",
-    heroGradient:
-      "border-emerald-500/30 from-emerald-500/12 via-white to-white dark:from-emerald-500/12 dark:via-slate-900 dark:to-slate-900",
+    heroBg:
+      "border-slate-200 bg-gradient-to-br from-emerald-50/80 via-white to-white dark:border-emerald-500/30 dark:from-emerald-500/12 dark:via-slate-900 dark:to-slate-900",
+    ringStroke: "stroke-emerald-500",
   },
   amber: {
-    border: "border-amber-500/35",
-    iconBg: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+    border: "border-amber-200 dark:border-amber-500/35",
+    iconBg: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
     label: "Requiere atención",
-    heroGradient:
-      "border-amber-500/35 from-amber-500/12 via-white to-white dark:from-amber-500/12 dark:via-slate-900 dark:to-slate-900",
+    heroBg:
+      "border-amber-200 bg-gradient-to-br from-amber-50/70 via-white to-white dark:border-amber-500/35 dark:from-amber-500/12 dark:via-slate-900 dark:to-slate-900",
+    ringStroke: "stroke-amber-500",
   },
   rose: {
-    border: "border-rose-500/35",
-    iconBg: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+    border: "border-rose-200 dark:border-rose-500/35",
+    iconBg: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
     label: "Acción urgente",
-    heroGradient:
-      "border-rose-500/35 from-rose-500/12 via-white to-white dark:from-rose-500/12 dark:via-slate-900 dark:to-slate-900",
+    heroBg:
+      "border-rose-200 bg-gradient-to-br from-rose-50/70 via-white to-white dark:border-rose-500/35 dark:from-rose-500/12 dark:via-slate-900 dark:to-slate-900",
+    ringStroke: "stroke-rose-500",
   },
 };
 
-/** Vista de inicio con hero de estado global, revisión en 1 clic, semáforo doble y dependencias. */
+function ScoreRing({ score, level }: { score: number; level: HealthLevel }) {
+  const clamped = Math.max(0, Math.min(100, score));
+  const radius = 38;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="relative flex h-24 w-24 shrink-0 items-center justify-center">
+      <svg className="h-24 w-24 -rotate-90" viewBox="0 0 96 96" aria-hidden="true">
+        <circle
+          cx="48"
+          cy="48"
+          r={radius}
+          fill="none"
+          strokeWidth="8"
+          className="stroke-slate-200 dark:stroke-slate-800"
+        />
+        <circle
+          cx="48"
+          cy="48"
+          r={radius}
+          fill="none"
+          strokeWidth="8"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={offset}
+          className={`transition-all duration-500 ${LEVEL_STYLES[level].ringStroke}`}
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center">
+        <span className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+          {clamped}
+        </span>
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          / 100
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Vista de Inicio v2.0.0 con Puntuación de Protección 0–100, Escudo en Tiempo Real, S.M.A.R.T. y 1 Clic. */
 export function InicioView({
   security,
+  securityAudit,
+  realtimeStatus,
   dependencies,
   usbShield,
   platform,
@@ -77,6 +132,8 @@ export function InicioView({
   installingDeps,
   oneClickState,
   onRunOneClickCheck,
+  onToggleRealtimeShield,
+  onQuickAuditAction,
   onRecheckDependencies,
   onInstallMissingDependencies,
   onUpdateSignatures,
@@ -85,6 +142,7 @@ export function InicioView({
 }: InicioViewProps) {
   const metrics = useMetrics();
   const [checkingDeps, setCheckingDeps] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const hasMissingDeps = dependencies.some((d) => !d.installed);
   const hasFreshclam = dependencies.some((d) => d.id === "freshclam" && d.installed);
@@ -109,16 +167,21 @@ export function InicioView({
         ? "amber"
         : "emerald";
 
+  const auditLevel: HealthLevel = securityAudit?.level ?? security.level;
   const globalLevel: HealthLevel =
-    security.level === "rose" || equipmentLevel === "rose"
+    auditLevel === "rose" || equipmentLevel === "rose"
       ? "rose"
-      : security.level === "amber" || equipmentLevel === "amber"
+      : auditLevel === "amber" || equipmentLevel === "amber"
         ? "amber"
         : "emerald";
 
   const secStyle = LEVEL_STYLES[security.level];
   const eqStyle = LEVEL_STYLES[equipmentLevel];
   const heroStyle = LEVEL_STYLES[globalLevel];
+  const scoreValue = securityAudit?.score ?? (security.level === "emerald" ? 90 : 60);
+  const pendingQuickActions = (securityAudit?.items ?? []).filter(
+    (item) => item.quickActionId && item.quickActionLabel
+  );
 
   const handleRecheckDeps = async () => {
     setCheckingDeps(true);
@@ -126,6 +189,15 @@ export function InicioView({
       await onRecheckDependencies();
     } finally {
       setCheckingDeps(false);
+    }
+  };
+
+  const handleRunAction = async (actionId: string) => {
+    setBusyActionId(actionId);
+    try {
+      await onQuickAuditAction(actionId);
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -143,21 +215,21 @@ export function InicioView({
     ramPercent > 88 ? "bg-rose-500" : ramPercent > 75 ? "bg-amber-500" : "bg-emerald-500";
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Banner superior de preparación inicial o progreso de firmas */}
       {showInitialSetupBanner && (
         <section
           className={`rounded-2xl border p-5 shadow-xs ${
             freshclamState.running
-              ? "border-emerald-500/35 bg-emerald-500/10"
-              : "border-amber-500/35 bg-amber-500/10"
+              ? "border-emerald-200 bg-emerald-50/70 dark:border-emerald-500/35 dark:bg-emerald-500/10"
+              : "border-amber-200 bg-amber-50/70 dark:border-amber-500/35 dark:bg-amber-500/10"
           }`}
         >
           {freshclamState.running ? (
             <div>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                     <RefreshCw className="h-5 w-5 animate-spin" />
                   </div>
                   <div>
@@ -183,13 +255,6 @@ export function InicioView({
                   style={{ width: `${freshclamState.progress}%` }}
                 />
               </div>
-
-              {freshclamState.isInitialSetup && (
-                <p className="mt-2.5 text-[11px] text-slate-600 dark:text-slate-300">
-                  Esto solo ocurre la primera vez que abres DTV Care. Puedes seguir usando la
-                  aplicación mientras termina.
-                </p>
-              )}
             </div>
           ) : (
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -219,73 +284,83 @@ export function InicioView({
         </section>
       )}
 
-      {/* Tarjeta Hero superior: estado global del equipo + Revisión Completa en 1 Clic */}
-      <section
-        className={`rounded-2xl border bg-gradient-to-br p-6 shadow-sm ${heroStyle.heroGradient}`}
-      >
+      {/* Cabecera Hero: Puntuación de Protección 0–100 + Escudo rápido + Revisión 1 Clic */}
+      <section className={`rounded-2xl border p-6 shadow-xs ${heroStyle.heroBg}`}>
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-start gap-4">
-            <div
-              className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl shadow-xs ${heroStyle.iconBg}`}
-            >
-              {globalLevel === "emerald" ? (
-                <ShieldCheck className="h-7 w-7" />
-              ) : (
-                <ShieldAlert className="h-7 w-7" />
-              )}
-            </div>
+            <ScoreRing score={scoreValue} level={auditLevel} />
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   <Sparkles className="h-3 w-3" />
-                  Estado global del equipo
+                  Puntuación de Protección
                 </span>
                 <TrafficBadge
                   level={globalLevel}
                   label={
                     globalLevel === "emerald"
-                      ? "Todo en orden"
+                      ? "Protección óptima"
                       : globalLevel === "amber"
-                        ? "Revisión recomendada"
-                        : "Requiere atención"
+                        ? "Mejorable en 1 clic"
+                        : "Acción recomendada"
                   }
                 />
               </div>
 
               <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-                {globalLevel === "emerald"
-                  ? "Tu equipo está protegido, estable y listo"
-                  : security.level !== "emerald"
-                    ? security.headline
-                    : "Revisa el estado preventivo de tu almacenamiento"}
+                {securityAudit?.headline ??
+                  (globalLevel === "emerald"
+                    ? "Tu equipo está protegido, estable y listo"
+                    : security.headline)}
               </h2>
               <p className="mt-1 max-w-2xl text-sm text-slate-600 dark:text-slate-300">
-                Ejecuta en un clic el análisis rápido de amenazas, lectura física S.M.A.R.T. y
-                cálculo seguro de temporales sin tocar documentos ni contraseñas.
+                {securityAudit?.summary ??
+                  "Ejecuta en un clic el análisis rápido de amenazas, lectura física S.M.A.R.T. y cálculo seguro de temporales sin tocar tus archivos personales."}
               </p>
 
+              {/* Acciones rápidas de 1 clic para llegar al 100 % */}
+              {pendingQuickActions.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {pendingQuickActions.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      disabled={busyActionId === item.quickActionId}
+                      onClick={() =>
+                        item.quickActionId && void handleRunAction(item.quickActionId)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                      {busyActionId === item.quickActionId
+                        ? "Aplicando..."
+                        : `${item.quickActionLabel} (+${item.pointsMax - item.pointsEarned} pts)`}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                <span className="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
                   Firmas: <strong>{formatVersionBadge(security.signaturesVersion)}</strong>
-                  {security.usingSystemFallback ? " (respaldo sistema)" : ""}
                 </span>
-                <span className="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
-                  Discos: <strong>{metrics.smartSummaryText}</strong>
+                <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                  S.M.A.R.T.: <strong>{metrics.smartSummaryText}</strong>
                 </span>
-                <span className="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
                   Escudo USB: <strong>{usbShield ? "Activo" : "Inactivo"}</strong>
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex shrink-0 flex-col items-stretch gap-2 sm:flex-row lg:flex-col lg:items-end">
+          <div className="flex shrink-0 flex-col items-stretch gap-2.5 sm:flex-row lg:flex-col lg:items-end">
             <button
               type="button"
               disabled={oneClickState.running}
               onClick={onRunOneClickCheck}
-              className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-emerald-600 px-6 py-3.5 text-sm font-bold text-white shadow-lg shadow-emerald-900/25 transition hover:bg-emerald-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-emerald-600 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-emerald-900/15 transition hover:bg-emerald-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {oneClickState.running ? (
                 <>
@@ -305,8 +380,66 @@ export function InicioView({
           </div>
         </div>
 
+        {/* Barra rápida integrada del Escudo en Tiempo Real */}
+        <div className="mt-5 flex flex-col gap-3 rounded-xl border border-slate-200 bg-white/90 px-4 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-950/70">
+          <div className="flex items-center gap-3">
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                realtimeStatus.enabled
+                  ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400"
+                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+              }`}
+            >
+              <Shield className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                  Escudo en Tiempo Real
+                </span>
+                <TrafficBadge
+                  level={realtimeStatus.enabled ? "emerald" : "amber"}
+                  label={realtimeStatus.enabled ? "Activo" : "Pausado"}
+                  pulse={realtimeStatus.enabled && realtimeStatus.queueDepth > 0}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {realtimeStatus.enabled
+                  ? `Vigilando ${realtimeStatus.watchedFolders.length} carpeta(s) · ${realtimeStatus.filesProtectedToday.toLocaleString("es-ES")} archivos protegidos hoy`
+                  : "Pausado: las descargas nuevas no se analizarán automáticamente."}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate("antivirus")}
+              className="text-xs font-semibold text-slate-600 hover:text-emerald-600 dark:text-slate-300 dark:hover:text-emerald-400"
+            >
+              Detalles
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={realtimeStatus.enabled}
+              aria-label="Activar o pausar Escudo en Tiempo Real"
+              onClick={onToggleRealtimeShield}
+              className={`relative inline-flex h-7 w-13 shrink-0 items-center rounded-full transition ${
+                realtimeStatus.enabled ? "bg-emerald-600" : "bg-slate-300 dark:bg-slate-700"
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition ${
+                  realtimeStatus.enabled ? "translate-x-7" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
         {(oneClickState.running || oneClickState.progress > 0) && (
-          <div className="mt-5 rounded-xl border border-slate-200 bg-white/85 p-4 dark:border-slate-800 dark:bg-slate-950/75">
+          <div className="mt-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-950/75">
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 {oneClickState.currentStep}
@@ -337,7 +470,7 @@ export function InicioView({
         )}
       </section>
 
-      {/* Semáforo doble: Estado de Seguridad + Salud del Equipo */}
+      {/* Tarjetas dobles: Estado de Seguridad + Salud del Equipo */}
       <div className="grid gap-5 lg:grid-cols-2">
         {/* Tarjeta 1: Estado de Seguridad */}
         <section
@@ -372,13 +505,13 @@ export function InicioView({
             </p>
 
             <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
                 <p className="text-slate-500 dark:text-slate-400">Firmas antivirus</p>
                 <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
                   {formatVersionBadge(security.signaturesVersion)} · {security.signaturesUpdatedAt}
                 </p>
               </div>
-              <div className="rounded-xl border border-slate-200/90 bg-slate-50/90 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
                 <p className="text-slate-500 dark:text-slate-400">En cuarentena</p>
                 <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
                   {security.threatsBlockedCount} archivo(s) aislado(s)
@@ -395,9 +528,10 @@ export function InicioView({
             <button
               type="button"
               onClick={() => onNavigate("antivirus")}
-              className="text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
             >
-              Ir a Antivirus →
+              Ir a Antivirus
+              <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
         </section>
@@ -502,7 +636,7 @@ export function InicioView({
                     {metrics.volumes.slice(0, 4).map((vol) => (
                       <div
                         key={vol.mountPoint}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/60"
+                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/60"
                       >
                         <span
                           className="truncate font-mono font-semibold text-slate-700 dark:text-slate-300"
@@ -529,16 +663,17 @@ export function InicioView({
             <button
               type="button"
               onClick={() => onNavigate("doctor-pc")}
-              className="text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
             >
-              Abrir Doctor PC →
+              Abrir Doctor PC
+              <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
         </section>
       </div>
 
       {/* Tarjeta de estado de dependencias y firmas con acción directa */}
-      <section className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -631,7 +766,7 @@ export function InicioView({
           {dependencies.map((dep) => (
             <div
               key={dep.id}
-              className="rounded-xl border border-slate-200/90 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-950/60"
+              className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-950/60"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-sm font-bold text-slate-900 dark:text-white">

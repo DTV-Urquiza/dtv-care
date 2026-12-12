@@ -6,8 +6,10 @@ import {
   History,
   ScanSearch,
   Search,
+  ShieldAlert,
   Sparkles,
   Trash2,
+  UserCheck,
 } from "lucide-react";
 import { TrafficBadge } from "../components/TrafficBadge";
 import type { HistoryEntry, HistoryEntryType } from "../types";
@@ -16,11 +18,12 @@ interface HistorialViewProps {
   entries: HistoryEntry[];
 }
 
-type FilterOption = "all" | "scan" | "cleanup" | "update";
+type FilterOption = "all" | "scan" | "realtime" | "cleanup" | "update";
 
 const FILTER_LABELS: { id: FilterOption; label: string }[] = [
   { id: "all", label: "Todos" },
   { id: "scan", label: "Escaneos" },
+  { id: "realtime", label: "Escudo Real" },
   { id: "cleanup", label: "Limpiezas" },
   { id: "update", label: "Actualizaciones" },
 ];
@@ -29,6 +32,8 @@ function EntryIcon({ type }: { type: HistoryEntryType }) {
   switch (type) {
     case "scan":
       return <ScanSearch className="h-4 w-4 text-emerald-500" />;
+    case "realtime":
+      return <ShieldAlert className="h-4 w-4 text-amber-500" />;
     case "cleanup":
       return <Trash2 className="h-4 w-4 text-amber-500" />;
     case "update":
@@ -37,10 +42,12 @@ function EntryIcon({ type }: { type: HistoryEntryType }) {
       return <FlaskConical className="h-4 w-4 text-emerald-500" />;
     case "one-click":
       return <Sparkles className="h-4 w-4 text-emerald-500" />;
+    case "account":
+      return <UserCheck className="h-4 w-4 text-emerald-500" />;
   }
 }
 
-/** Vista de Historial con registro cronológico y filtros de escaneos y limpiezas. */
+/** Vista de Historial con registro cronológico y filtros de escaneos, escudo y limpiezas. */
 export function HistorialView({ entries }: HistorialViewProps) {
   const [filter, setFilter] = useState<FilterOption>("all");
   const [searchTerm, setSearchTerm] = useState("");
@@ -75,7 +82,7 @@ export function HistorialView({ entries }: HistorialViewProps) {
               onClick={() => setFilter(opt.id)}
               className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 filter === opt.id
-                  ? "bg-emerald-600 text-white"
+                  ? "bg-emerald-600 text-white shadow-xs"
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               }`}
             >
@@ -104,7 +111,7 @@ export function HistorialView({ entries }: HistorialViewProps) {
             Todavía no hay registros en el historial
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Los análisis antivirus, actualizaciones de firmas y verificaciones aparecerán aquí automáticamente.
+            Los análisis antivirus, detecciones del Escudo en Tiempo Real y limpiezas aparecerán aquí automáticamente.
           </p>
         </section>
       ) : filteredEntries.length === 0 ? (

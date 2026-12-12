@@ -1,5 +1,6 @@
 import { BRANDING } from "../config/branding";
 import type {
+  AccountStatus,
   AppReleaseInfo,
   AppSettings,
   AppsScanReport,
@@ -14,13 +15,19 @@ import type {
   FreshclamProgressEvent,
   HistoryEntry,
   InstallDependenciesResult,
+  NetworkDiagReport,
   OneClickCheckResult,
   OneClickProgressEvent,
   QuarantineItem,
+  RealtimeShieldStatus,
+  RealtimeThreatEvent,
   ScanMode,
   ScanProgressEvent,
+  SecurityAuditReport,
   SecurityOverview,
+  SendReportResult,
   SmartReport,
+  StartupListReport,
   SystemMetrics,
   UsbDetectedEvent,
 } from "../types";
@@ -54,7 +61,7 @@ export async function openExternalUrl(url: string): Promise<void> {
       await openUrl(url);
       return;
     } catch {
-      // Si el opener no responde en entorno de desarrollo, abrimos con window.open
+      // Si el opener no responde en desarrollo, abrimos con window.open
     }
   }
   window.open(url, "_blank", "noopener,noreferrer");
@@ -65,9 +72,14 @@ export async function getSettings(): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("get_settings");
 }
 
-/** Guarda las preferencias en `settings.json` y sincroniza el monitor USB. */
+/** Guarda las preferencias en `settings.json` y sincroniza todos los servicios. */
 export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("save_settings", { settings });
+}
+
+/** Restablece los ajustes predeterminados conservando la licencia aceptada. */
+export async function resetDefaultSettings(): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("reset_default_settings");
 }
 
 /** Cierra la aplicación limpiamente desde el backend Tauri. */
@@ -82,6 +94,117 @@ export async function exitApp(): Promise<void> {
 /** Activa o desactiva el Escudo USB en segundo plano. */
 export async function setUsbShield(enabled: boolean): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("set_usb_shield", { enabled });
+}
+
+/** Consulta el estado del inicio automático en el SO (`tauri-plugin-autostart`). */
+export async function getAutostartStatus(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  try {
+    const { isEnabled } = await import("@tauri-apps/plugin-autostart");
+    return await isEnabled();
+  } catch {
+    return tauriInvoke<boolean>("get_autostart_status");
+  }
+}
+
+/** Activa o desactiva el inicio automático (`--minimized`) en el sistema y `settings.json`. */
+export async function setAutostartEnabled(enabled: boolean): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("set_autostart_enabled", { enabled });
+}
+
+/** Devuelve el estado y contadores en vivo del Escudo en Tiempo Real. */
+export async function getRealtimeShieldStatus(): Promise<RealtimeShieldStatus> {
+  return tauriInvoke<RealtimeShieldStatus>("get_realtime_shield_status");
+}
+
+/** Activa o pausa en caliente el Escudo en Tiempo Real. */
+export async function setRealtimeShieldEnabled(
+  enabled: boolean
+): Promise<RealtimeShieldStatus> {
+  return tauriInvoke<RealtimeShieldStatus>("set_realtime_shield_enabled", { enabled });
+}
+
+/** Añade una carpeta extra vigilada por el Escudo en Tiempo Real. */
+export async function addRealtimeWatchedDir(path: string): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("add_realtime_watched_dir", { path });
+}
+
+/** Quita una carpeta adicional de la vigilancia del Escudo en Tiempo Real. */
+export async function removeRealtimeWatchedDir(path: string): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("remove_realtime_watched_dir", { path });
+}
+
+/** Añade una ruta o extensión a la lista de Exclusiones. */
+export async function addExclusion(pattern: string): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("add_exclusion", { pattern });
+}
+
+/** Elimina una regla de la lista de Exclusiones. */
+export async function removeExclusion(pattern: string): Promise<AppSettings> {
+  return tauriInvoke<AppSettings>("remove_exclusion", { pattern });
+}
+
+/** Lista los programas configurados en el arranque del usuario. */
+export async function listStartupItems(): Promise<StartupListReport> {
+  return tauriInvoke<StartupListReport>("list_startup_items");
+}
+
+/** Activa o desactiva una entrada de programa al inicio de usuario. */
+export async function setStartupItemEnabled(
+  id: string,
+  enabled: boolean
+): Promise<StartupListReport> {
+  return tauriInvoke<StartupListReport>("set_startup_item_enabled", { id, enabled });
+}
+
+/** Ejecuta el diagnóstico completo de red (latencias, DNS, IP local, puerta de enlace). */
+export async function runNetworkDiagnostics(): Promise<NetworkDiagReport> {
+  return tauriInvoke<NetworkDiagReport>("run_network_diagnostics");
+}
+
+/** Ejecuta la auditoría de seguridad en solo lectura del equipo (Puntuación 0–100). */
+export async function getSecurityAudit(): Promise<SecurityAuditReport> {
+  return tauriInvoke<SecurityAuditReport>("get_security_audit");
+}
+
+/** Obtiene el estado de la cuenta vinculada Google / `dtvurquiza.com`. */
+export async function getAccountStatus(): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("get_account_status");
+}
+
+/** Inicia el flujo OAuth 2.0 + PKCE con Google en el navegador del sistema. */
+export async function startGoogleLogin(): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("start_google_login");
+}
+
+/** Cancela un inicio de sesión con Google pendiente en el navegador. */
+export async function cancelGoogleLogin(): Promise<boolean> {
+  return tauriInvoke<boolean>("cancel_google_login");
+}
+
+/** Vincula el equipo con el código temporal de 6 dígitos generado en `dtvurquiza.com`. */
+export async function linkAccountWithCode(code: string): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("link_account_with_code", { code });
+}
+
+/** Sincroniza nombre del equipo y preferencias con `dtvurquiza.com`. */
+export async function syncAccountPreferences(): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("sync_account_preferences");
+}
+
+/** Envía el informe técnico `.txt` enriquecido a la cuenta del cliente en `dtvurquiza.com`. */
+export async function sendReportToDtvAccount(): Promise<SendReportResult> {
+  return tauriInvoke<SendReportResult>("send_report_to_dtv_account");
+}
+
+/** Cierra la sesión local borrando tokens del keyring / bóveda cifrada. */
+export async function logoutAccount(): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("logout_account");
+}
+
+/** Desvincula este equipo tanto en `dtvurquiza.com` como en local. */
+export async function unlinkDevice(): Promise<AccountStatus> {
+  return tauriInvoke<AccountStatus>("unlink_device");
 }
 
 /** Obtiene el historial persistido en `history.json`. */
@@ -181,10 +304,7 @@ export async function getCachedSmartReport(): Promise<SmartReport | null> {
   return tauriInvoke<SmartReport | null>("get_cached_smart_report");
 }
 
-/**
- * Lee S.M.A.R.T. bajo demanda. Con `refresh = false` reutiliza la caché de sesión; con `true` vuelve a leer
- * (elevando solo `smartctl`, en una única petición, si hace falta).
- */
+/** Lee S.M.A.R.T. bajo demanda. */
 export async function getSmartHealth(refresh = false): Promise<SmartReport> {
   return tauriInvoke<SmartReport>("get_smart_health", { refresh });
 }
@@ -271,16 +391,58 @@ export async function onTrayQuickCheck(handler: () => void): Promise<UnlistenFn>
   return listen("tray-quick-check", () => handler());
 }
 
+/** Suscripción a cambios del Escudo en Tiempo Real desde la bandeja del sistema. */
+export async function onTrayShieldToggled(
+  handler: (enabled: boolean) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<boolean>("tray-shield-toggled", (e) => handler(e.payload));
+}
+
+/** Suscripción a actualizaciones en vivo del estado del Escudo en Tiempo Real. */
+export async function onRealtimeShieldStatus(
+  handler: (status: RealtimeShieldStatus) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<RealtimeShieldStatus>("realtime-shield-status", (e) =>
+    handler(e.payload)
+  );
+}
+
+/** Suscripción a alertas inmediatas de amenazas bloqueadas en tiempo real. */
+export async function onRealtimeThreatDetected(
+  handler: (event: RealtimeThreatEvent) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<RealtimeThreatEvent>("realtime-threat-detected", (e) =>
+    handler(e.payload)
+  );
+}
+
+/** Suscripción a cambios de sesión / vinculación de cuenta. */
+export async function onAuthStateChanged(
+  handler: (status: AccountStatus) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<AccountStatus>("auth-state-changed", (e) => handler(e.payload));
+}
+
 /** Abre el diálogo nativo de Tauri v2 para seleccionar archivos o carpetas reales. */
-export async function pickNativePaths(directory: boolean): Promise<string[]> {
+export async function pickNativePaths(
+  directory: boolean,
+  multiple = true,
+  customTitle?: string
+): Promise<string[]> {
   if (!isTauriRuntime()) return [];
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
-    multiple: true,
+    multiple,
     directory,
-    title: directory
-      ? "Seleccionar carpetas para analizar"
-      : "Seleccionar archivos para analizar",
+    title:
+      customTitle ??
+      (directory
+        ? "Seleccionar carpetas para analizar"
+        : "Seleccionar archivos para analizar"),
   });
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];
@@ -339,6 +501,11 @@ export interface TechnicianReportInput {
   quarantine: QuarantineItem[];
   history: HistoryEntry[];
   usbShield: boolean;
+  securityAudit?: SecurityAuditReport | null;
+  realtimeStatus?: RealtimeShieldStatus | null;
+  networkReport?: NetworkDiagReport | null;
+  startupReport?: StartupListReport | null;
+  accountStatus?: AccountStatus | null;
 }
 
 /** Genera el contenido del informe técnico .txt para enviar al taller de DTV Urquiza. */
@@ -354,15 +521,18 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
     )
     .join("\n");
 
-  const disksLines = input.disks
-    .map(
-      (disk) =>
-        `  - ${disk.model} [${disk.interfaceType} · ${disk.devicePath}]\n` +
-        `    Salud: ${disk.healthPercent}% (${disk.status.toUpperCase()}) | Temp: ${disk.temperatureC} °C | ` +
-        `Horas: ${disk.powerOnHours} h | Sectores reasignados: ${disk.reallocatedSectors}\n` +
-        `    Resumen: ${disk.friendlySummary}`
-    )
-    .join("\n");
+  const disksLines =
+    input.disks.length === 0
+      ? "  (Sin lectura S.M.A.R.T. cargada todavía)"
+      : input.disks
+          .map(
+            (disk) =>
+              `  - ${disk.model} [${disk.interfaceType} · ${disk.devicePath}]\n` +
+              `    Salud: ${disk.healthPercent}% (${disk.status.toUpperCase()}) | Temp: ${disk.temperatureC} °C | ` +
+              `Horas: ${disk.powerOnHours} h | Sectores reasignados: ${disk.reallocatedSectors}\n` +
+              `    Resumen: ${disk.friendlySummary}`
+          )
+          .join("\n");
 
   const quarantineLines =
     input.quarantine.length === 0
@@ -377,10 +547,29 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
           )
           .join("\n");
 
-  const historyLines = input.history
-    .slice(0, 8)
-    .map((h) => `  - [${h.date}] ${h.title}: ${h.summary} (${h.durationLabel})`)
-    .join("\n");
+  const historyLines =
+    input.history.length === 0
+      ? "  (Sin eventos previos)"
+      : input.history
+          .slice(0, 8)
+          .map((h) => `  - [${h.date}] ${h.title}: ${h.summary} (${h.durationLabel})`)
+          .join("\n");
+
+  const auditLine = input.securityAudit
+    ? `  Puntuación       : ${input.securityAudit.score}/100 (${input.securityAudit.headline})`
+    : "  Puntuación       : Pendiente";
+
+  const realtimeLine = input.realtimeStatus
+    ? `  Escudo Tiempo R. : ${input.realtimeStatus.enabled ? "ACTIVO" : "PAUSADO"} (${input.realtimeStatus.filesProtectedToday} hoy)`
+    : "  Escudo Tiempo R. : N/D";
+
+  const netLine = input.networkReport
+    ? `  Red              : ${input.networkReport.statusLabel} (DNS: ${input.networkReport.dnsOk ? "OK" : "Error"})`
+    : "  Red              : Sin comprobar aún";
+
+  const accountLine = input.accountStatus?.linked
+    ? `  Cuenta DTV       : Vinculada (${input.accountStatus.email ?? input.accountStatus.deviceName})`
+    : "  Cuenta DTV       : No vinculada (100 % local)";
 
   return [
     sep,
@@ -394,12 +583,16 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
     "",
     "1. RESUMEN DEL EQUIPO Y SEGURIDAD",
     sub,
+    auditLine,
+    realtimeLine,
     `  Estado seguridad : ${input.security.headline} (${input.security.level.toUpperCase()})`,
     `  Firmas antivirus : ${input.security.signaturesVersion} (${input.security.signaturesUpdatedAt})`,
     `  Último análisis  : ${input.security.lastScanAt}`,
     `  Escudo USB       : ${input.usbShield ? "Activado" : "Desactivado"}`,
     `  CPU / RAM / Disco: ${input.metrics.cpuPercent}% CPU | ${input.metrics.ramUsedGb}/${input.metrics.ramTotalGb} GB RAM | ${input.metrics.diskUsedGb}/${input.metrics.diskTotalGb} GB Disco`,
     `  Salud S.M.A.R.T. : ${input.metrics.smartSummaryText}`,
+    netLine,
+    accountLine,
     "",
     "2. DEPENDENCIAS DEL SISTEMA",
     sub,

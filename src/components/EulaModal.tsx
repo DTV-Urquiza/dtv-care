@@ -9,6 +9,7 @@ import {
   LogOut,
   Scale,
   ShieldCheck,
+  UserCheck,
   X,
 } from "lucide-react";
 import logoUrl from "../assets/logo.png";
@@ -25,7 +26,7 @@ interface EulaModalProps {
 }
 
 /**
- * Pantalla obligatoria de primera apertura y consulta de Licencia (GNU GPLv3) y Privacidad 100 % Local.
+ * Pantalla obligatoria de primera apertura y consulta de Licencia (GNU GPLv3) y Privacidad 100 % Local (v2.0.0).
  */
 export function EulaModal({
   open,
@@ -69,7 +70,7 @@ export function EulaModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-3 backdrop-blur-sm sm:p-5"
       onClick={!isOnboarding ? onClose : undefined}
       role="dialog"
       aria-modal="true"
@@ -80,12 +81,12 @@ export function EulaModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Cabecera corporativa fija */}
-        <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-gradient-to-r from-emerald-500/10 via-white to-white px-5 py-4 dark:border-slate-800 dark:from-emerald-500/10 dark:via-slate-900 dark:to-slate-900 sm:px-6">
+        <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-gradient-to-r from-emerald-50 via-white to-white px-5 py-4 dark:border-slate-800 dark:from-emerald-500/10 dark:via-slate-900 dark:to-slate-900 sm:px-6">
           <div className="flex items-center gap-3.5">
             <img
               src={logoUrl}
               alt={BRANDING.company}
-              className="h-13 w-13 shrink-0 rounded-xl border border-slate-200/80 bg-white object-contain p-0.5 shadow-sm dark:border-slate-700/80"
+              className="h-13 w-13 shrink-0 rounded-xl border border-slate-200 bg-white object-contain p-0.5 shadow-xs dark:border-slate-700/80"
             />
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -101,11 +102,11 @@ export function EulaModal({
                 id="eula-modal-title"
                 className="mt-1.5 text-base font-bold tracking-tight text-slate-900 dark:text-white sm:text-lg"
               >
-                {BRANDING.appName} — Software Gratuito de {BRANDING.company}
+                {BRANDING.appName} v{BRANDING.version} — {BRANDING.company}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {isOnboarding
-                  ? "Antes de empezar, revisa nuestro compromiso de privacidad y el acuerdo de licencia gratuita."
+                  ? "Antes de empezar, revisa nuestro compromiso de privacidad 100 % local y la licencia gratuita."
                   : "Condiciones de uso gratuito bajo GNU GPLv3 y garantía de procesamiento 100 % local."}
               </p>
             </div>
@@ -126,7 +127,7 @@ export function EulaModal({
         {/* Contenido desplazable */}
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5 text-xs leading-relaxed sm:px-6">
           {/* Bloque 1: Compromiso de Privacidad Total */}
-          <section className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 dark:bg-emerald-500/[0.07]">
+          <section className="rounded-2xl border border-emerald-500/30 bg-emerald-50/70 p-4 dark:bg-emerald-500/[0.07]">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -135,27 +136,37 @@ export function EulaModal({
             </div>
 
             <div className="mt-3 space-y-2.5 text-slate-700 dark:text-slate-200">
-              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white/80 p-3 dark:bg-slate-950/60">
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white p-3 dark:bg-slate-950/60">
                 <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <p>
-                  Todos los análisis de virus, la lectura física S.M.A.R.T. de discos, la limpieza
-                  de archivos temporales, la cuarentena (<code className="font-mono">.dtvq</code>) y
-                  los informes se ejecutan y guardan{" "}
-                  <strong>100 % en local dentro de tu equipo</strong>.
+                  Toda la protección —incluido el <strong>Escudo en Tiempo Real</strong> en
+                  Descargas, Escritorio y USB, análisis ClamAV, lectura S.M.A.R.T., diagnóstico de
+                  red, gestor de inicio, limpieza segura y cuarentena (<code className="font-mono">.dtvq</code>
+                  )— se procesa y almacena <strong>100 % en local dentro de tu equipo</strong>.
                 </p>
               </div>
 
-              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white/80 p-3 dark:bg-slate-950/60">
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white p-3 dark:bg-slate-950/60">
                 <EyeOff className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <p>
                   <strong>
-                    DTV Care NO recopila telemetría, NO sube tus archivos, NO lee contraseñas ni
-                    envía datos personales a ningún servidor.
+                    DTV Care NO recopila telemetría, NO sube tus archivos personales, NO lee
+                    contraseñas ni envía datos ocultos a ningún servidor.
                   </strong>
                 </p>
               </div>
 
-              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white/80 p-3 dark:bg-slate-950/60">
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white p-3 dark:bg-slate-950/60">
+                <UserCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <p>
+                  <strong>Cuenta Google / dtvurquiza.com 100 % opcional:</strong> no necesitas crear
+                  ni iniciar sesión para usar ninguna función de seguridad. Solo si decides
+                  vincular tu cuenta (OAuth 2.0 + PKCE con llavero seguro del sistema), se
+                  sincronizarán tus preferencias o los informes técnicos que envíes manualmente.
+                </p>
+              </div>
+
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-white p-3 dark:bg-slate-950/60">
                 <Globe className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <div>
                   <p className="font-semibold text-slate-900 dark:text-white">
@@ -163,16 +174,17 @@ export function EulaModal({
                   </p>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-600 dark:text-slate-300">
                     <li>
-                      Descarga oficial de firmas antivirus de ClamAV (
+                      Descarga oficial de firmas antivirus ClamAV (
                       <span className="font-mono">database.clamav.net</span>).
                     </li>
                     <li>
-                      Comprobación opcional de nuevas versiones en GitHub (
-                      <span className="font-mono">DTV-Urquiza/dtv-care</span>).
+                      Comprobación de nuevas versiones en GitHub (
+                      <span className="font-mono">DTV-Urquiza/dtv-care</span>) y diagnóstico de
+                      latencia de red bajo demanda.
                     </li>
                     <li>
-                      Apertura de WhatsApp o web oficial de {BRANDING.company} únicamente cuando tú
-                      haces clic manualmente.
+                      Inicio de sesión opcional con Google / <span className="font-mono">dtvurquiza.com</span>{" "}
+                      o apertura de WhatsApp únicamente cuando tú lo solicitas.
                     </li>
                   </ul>
                 </div>
@@ -181,7 +193,7 @@ export function EulaModal({
           </section>
 
           {/* Bloque 2: Acuerdo de Licencia GNU GPLv3 */}
-          <section className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+          <section className="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
             <div className="flex items-center gap-2">
               <Scale className="h-5 w-5 shrink-0 text-slate-600 dark:text-slate-300" />
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -202,17 +214,16 @@ export function EulaModal({
                 <FileCheck2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 <span>
                   El software se entrega <em>«tal cual»</em> (<strong>AS-IS</strong>), sin garantía
-                  expresa o implícita, como herramienta de mantenimiento y antivirus de segunda
-                  opinión (no sustituye a Microsoft Windows Defender ni a copias de seguridad
-                  periódicas).
+                  expresa o implícita, operando en espacio de usuario para convivir pacíficamente con{" "}
+                  <strong>Microsoft Windows Defender</strong> (nunca modifica Windows Security Center).
                 </span>
               </li>
               <li className="flex items-start gap-2">
                 <FileCheck2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 <span>
-                  El usuario es responsable de revisar los archivos antes de eliminarlos o
-                  restaurarlos desde la carpeta de Cuarentena (<code className="font-mono">.dtvq</code>
-                  ), así como de validar los elementos seleccionados en limpieza.
+                  Tras aceptar por primera vez, DTV Care activa el inicio automático minimizado en
+                  bandeja para mantener el Escudo en Tiempo Real activo (configurable en todo momento
+                  desde <strong>Ajustes</strong>).
                 </span>
               </li>
             </ul>
@@ -233,7 +244,7 @@ export function EulaModal({
                 <span>
                   He leído y acepto el{" "}
                   <strong>Acuerdo de Licencia (GNU GPLv3)</strong> y la{" "}
-                  <strong>Política de Privacidad local</strong>.
+                  <strong>Política de Privacidad 100 % local (v{BRANDING.version})</strong>.
                 </span>
               </label>
 
@@ -251,7 +262,7 @@ export function EulaModal({
                   type="button"
                   disabled={!checked || submitting}
                   onClick={() => void handleConfirmAccept()}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-md shadow-emerald-900/20 transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-md shadow-emerald-900/15 transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <CheckCircle2 className="h-4 w-4" />
                   {submitting ? "Guardando..." : "Aceptar y continuar"}
