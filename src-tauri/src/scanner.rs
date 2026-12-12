@@ -16,6 +16,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::quarantine;
+use crate::realtime_shield;
 use crate::storage::{self, HistoryEntry, QuarantineItem};
 use crate::updater;
 
@@ -130,7 +131,7 @@ pub struct EicarTestResult {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ClamLine {
+pub(crate) enum ClamLine {
     ThreatFound { path: String, threat: String },
     ScannedFile { path: String },
     SummaryScanned(u64),
@@ -140,7 +141,7 @@ enum ClamLine {
     Ignored,
 }
 
-fn parse_clamscan_line(raw: &str) -> ClamLine {
+pub(crate) fn parse_clamscan_line(raw: &str) -> ClamLine {
     let line = raw.trim();
     if line.is_empty() {
         return ClamLine::Ignored;
@@ -401,7 +402,7 @@ pub async fn start_scan_with_hooks(
         return Err("Ya hay un análisis antivirus en curso.".to_string());
     }
 
-    let prep_result = (|| -> Result<(PathBuf, PathBuf, PathBuf, Vec<PathBuf>), String> {
+    let prep_result = (|| -> Result<(PathBuf, PathBuf, PathBuf, Vec<PathBuf>, Vec<String>), String> {
         updater::ensure_clamav_env(app)?;
         let (db_dir, _using_fallback) = updater::resolve_effective_db_dir(app)?;
         if !updater::has_clamav_database(&db_dir) {
@@ -415,10 +416,11 @@ pub async fn start_scan_with_hooks(
         })?;
         let q_dir = quarantine::quarantine_dir(app)?;
         let targets = resolve_scan_targets(app, mode, custom_paths)?;
-        Ok((clamscan_path, db_dir, q_dir, targets))
+        let settings = storage::load_settings(app).unwrap_or_default();
+        Ok((clamscan_path, db_dir, q_dir, targets, settings.exclusions))
     })();
 
-    let (clamscan_path, db_dir, q_dir, targets) = match prep_result {
+    let (clamscan_path, db_dir, q_dir, targets, user_exclusions) = match prep_result {
         Ok(val) => val,
         Err(err) => {
             state.running.store(false, Ordering::SeqCst);
@@ -467,6 +469,31 @@ pub async fn start_scan_with_hooks(
         // Excluimos siempre el directorio de cuarentena .dtvq para no re-escanear archivos aislados.
         let q_regex = format!("^{}(/|$)", escape_posix_regex(&q_dir.to_string_lossy()));
         cmd.arg(format!("--exclude-dir={q_regex}"));
+
+        // Aplicamos exclusiones personalizadas del usuario.
+        for raw_excl in &user_exclusions {
+            let rule = raw_excl.trim();
+            if rule.is_empty() {
+                continue;
+            }
+            if !rule.contains('/') && !rule.contains('\\') {
+                if let Some(ext) = rule.strip_prefix("*.") {
+                    cmd.arg(format!("--exclude=\\.{}$", escape_posix_regex(ext.trim())));
+                } else if rule.starts_with('.') && !rule[1..].contains('.') && !rule.contains('*') {
+                    cmd.arg(format!("--exclude={}$", escape_posix_regex(rule)));
+                } else {
+                    cmd.arg(format!("--exclude=(^|[\\\\/]){}$", escape_posix_regex(rule)));
+                }
+            } else {
+                let p = std::path::Path::new(rule);
+                let escaped = escape_posix_regex(rule);
+                if p.is_dir() {
+                    cmd.arg(format!("--exclude-dir=^{}([\\\\/]|$)", escaped));
+                } else {
+                    cmd.arg(format!("--exclude=^{}$", escaped));
+                }
+            }
+        }
 
         match mode {
             ScanMode::Quick => {
@@ -537,6 +564,7 @@ pub async fn start_scan_with_hooks(
     let cancelled_flag = Arc::clone(&state.cancelled);
     let running_flag = Arc::clone(&state.running);
     let q_dir_scan = q_dir.clone();
+    let exclusions_for_task = user_exclusions;
 
     let targets_desc = targets
         .iter()
@@ -635,7 +663,13 @@ pub async fn start_scan_with_hooks(
                     }
                 }
                 StreamItem::Stdout(line) => match parse_clamscan_line(&line) {
-                    ClamLine::ThreatFound { path, .. } if is_inside_dir(&path, &q_dir_scan) => {
+                    ClamLine::ThreatFound { path, .. }
+                        if is_inside_dir(&path, &q_dir_scan)
+                            || realtime_shield::matches_exclusion(
+                                std::path::Path::new(&path),
+                                &exclusions_for_task,
+                            ) =>
+                    {
                         scanned_files += 1;
                     }
                     ClamLine::ThreatFound { path, threat } => {

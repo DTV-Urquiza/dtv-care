@@ -15,9 +15,10 @@ use tauri::{AppHandle, Manager};
 const SETTINGS_FILE: &str = "settings.json";
 const HISTORY_FILE: &str = "history.json";
 const QUARANTINE_FILE: &str = "quarantine.json";
+const REALTIME_STATS_FILE: &str = "realtime_stats.json";
 const MAX_HISTORY_ENTRIES: usize = 200;
 /// Versión vigente del Acuerdo de Licencia (GNU GPLv3) y Privacidad local.
-pub const CURRENT_EULA_VERSION: &str = "1.1.0";
+pub const CURRENT_EULA_VERSION: &str = "2.0.0";
 
 static STORAGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -30,11 +31,15 @@ fn lock_storage() -> Result<MutexGuard<'static, ()>, String> {
 }
 
 fn default_theme() -> String {
-    "dark".to_string()
+    "light".to_string()
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_realtime_action() -> String {
+    "quarantine".to_string()
 }
 
 fn default_eula_version() -> String {
@@ -45,15 +50,48 @@ fn default_eula_version() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    /// Tema visual seleccionado (`dark` o `light`).
+    /// Tema visual seleccionado (`light`, `dark` o `system`).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Activa el arranque automático al iniciar sesión en Windows o Linux.
+    #[serde(default = "default_true", alias = "auto_start_enabled")]
+    pub auto_start_enabled: bool,
+    /// Cuando inicia desde el arranque del sistema (`--minimized`), arranca oculto en la bandeja.
+    #[serde(default = "default_true", alias = "start_minimized")]
+    pub start_minimized: bool,
     /// Activa o desactiva el escudo automático para unidades USB.
     #[serde(default = "default_true", alias = "usb_shield")]
     pub usb_shield: bool,
-    /// Indica si la aplicación debe permanecer minimizada en la bandeja del sistema.
+    /// Indica si la aplicación debe permanecer minimizada en la bandeja del sistema al cerrar.
     #[serde(default = "default_true", alias = "minimize_to_tray")]
     pub minimize_to_tray: bool,
+    /// Habilita las notificaciones nativas del sistema operativo.
+    #[serde(default = "default_true", alias = "notifications_enabled")]
+    pub notifications_enabled: bool,
+    /// Activa o pausa el Escudo en Tiempo Real basado en eventos del sistema de archivos.
+    #[serde(default = "default_true", alias = "realtime_shield_enabled")]
+    pub realtime_shield_enabled: bool,
+    /// Respuesta ante amenaza detectada en tiempo real: `quarantine` (por defecto) o `alert`.
+    #[serde(default = "default_realtime_action", alias = "realtime_action")]
+    pub realtime_action: String,
+    /// Carpetas adicionales vigiladas en tiempo real configuradas por el usuario.
+    #[serde(default, alias = "realtime_watched_dirs")]
+    pub realtime_watched_dirs: Vec<String>,
+    /// Lista de exclusiones (rutas, carpetas o extensiones como `.iso` / `*.log`).
+    #[serde(default)]
+    pub exclusions: Vec<String>,
+    /// Nombre legible del equipo mostrado en la cuenta vinculada DTV Urquiza.
+    #[serde(default, alias = "device_name")]
+    pub device_name: String,
+    /// Client ID de Google OAuth 2.0 opcional configurado manualmente desde Ajustes.
+    #[serde(default, alias = "google_client_id_override")]
+    pub google_client_id_override: Option<String>,
+    /// Bytes acumulados liberados históricamente mediante Limpieza Segura.
+    #[serde(default, alias = "total_freed_bytes")]
+    pub total_freed_bytes: u64,
+    /// Número total de limpiezas seguras completadas.
+    #[serde(default, alias = "total_cleanups_count")]
+    pub total_cleanups_count: u64,
     /// Indica si el usuario aceptó el acuerdo de licencia GPLv3 y la política de privacidad local.
     #[serde(default, alias = "eula_accepted")]
     pub eula_accepted: bool,
@@ -69,11 +107,65 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            auto_start_enabled: true,
+            start_minimized: true,
             usb_shield: true,
             minimize_to_tray: true,
+            notifications_enabled: true,
+            realtime_shield_enabled: true,
+            realtime_action: default_realtime_action(),
+            realtime_watched_dirs: Vec::new(),
+            exclusions: Vec::new(),
+            device_name: String::new(),
+            google_client_id_override: None,
+            total_freed_bytes: 0,
+            total_cleanups_count: 0,
             eula_accepted: false,
             eula_version: default_eula_version(),
             eula_accepted_at: None,
+        }
+    }
+}
+
+/// Estadísticas diarias y acumuladas del Escudo en Tiempo Real persistidas en `realtime_stats.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimePersistedStats {
+    /// Clave del día local (`YYYY-MM-DD`) para reiniciar automáticamente contadores diarios.
+    pub day_key: String,
+    /// Archivos analizados correctamente hoy por el Escudo en Tiempo Real.
+    pub files_protected_today: u64,
+    /// Amenazas interceptadas hoy por el Escudo en Tiempo Real.
+    pub threats_blocked_today: u64,
+    /// Total histórico de amenazas interceptadas por el Escudo en Tiempo Real.
+    pub threats_blocked_total: u64,
+    /// Nombre o ruta corta del último archivo analizado.
+    pub last_scanned_file: Option<String>,
+    /// Fecha/hora legible del último archivo analizado.
+    pub last_scanned_at: Option<String>,
+}
+
+impl Default for RealtimePersistedStats {
+    fn default() -> Self {
+        Self {
+            day_key: current_day_key(),
+            files_protected_today: 0,
+            threats_blocked_today: 0,
+            threats_blocked_total: 0,
+            last_scanned_file: None,
+            last_scanned_at: None,
+        }
+    }
+}
+
+impl RealtimePersistedStats {
+    /// Reinicia contadores diarios si cambió la fecha local respecto a `day_key`.
+    pub fn normalize_for_today(&mut self) {
+        let today = current_day_key();
+        if self.day_key != today {
+            self.day_key = today;
+            self.files_protected_today = 0;
+            self.threats_blocked_today = 0;
         }
     }
 }
@@ -86,7 +178,7 @@ pub struct HistoryEntry {
     pub id: String,
     /// Fecha y hora formateada en español (`dd/mm/aaaa, HH:mm`).
     pub date: String,
-    /// Categoría del evento (`scan`, `cleanup`, `update`, `eicar`, `one-click`).
+    /// Categoría del evento (`scan`, `cleanup`, `update`, `eicar`, `one-click`, `realtime`, `account`).
     #[serde(rename = "type")]
     pub entry_type: String,
     /// Título descriptivo mostrado al usuario.
@@ -238,6 +330,39 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), Stri
     write_json_atomic(&path, settings)
 }
 
+/// Suma atómicamente los bytes liberados en una limpieza segura e incrementa el contador histórico.
+pub fn record_cleanup_freed_bytes(
+    app: &AppHandle,
+    freed_bytes: u64,
+) -> Result<AppSettings, String> {
+    let path = app_data_dir(app)?.join(SETTINGS_FILE);
+    let _guard = lock_storage()?;
+    let mut settings: AppSettings = read_json_or_default_unlocked(&path)?;
+    if freed_bytes > 0 {
+        settings.total_freed_bytes = settings.total_freed_bytes.saturating_add(freed_bytes);
+        settings.total_cleanups_count = settings.total_cleanups_count.saturating_add(1);
+        write_json_atomic_unlocked(&path, &settings)?;
+    }
+    Ok(settings)
+}
+
+/// Carga las estadísticas del Escudo en Tiempo Real desde `app_data_dir/realtime_stats.json`.
+pub fn load_realtime_stats(app: &AppHandle) -> Result<RealtimePersistedStats, String> {
+    let path = app_data_dir(app)?.join(REALTIME_STATS_FILE);
+    let mut stats: RealtimePersistedStats = read_json_or_default(&path)?;
+    stats.normalize_for_today();
+    Ok(stats)
+}
+
+/// Guarda de forma atómica las estadísticas del Escudo en Tiempo Real en `app_data_dir/realtime_stats.json`.
+pub fn save_realtime_stats(
+    app: &AppHandle,
+    stats: &RealtimePersistedStats,
+) -> Result<(), String> {
+    let path = app_data_dir(app)?.join(REALTIME_STATS_FILE);
+    write_json_atomic(&path, stats)
+}
+
 /// Carga el historial de actividad desde `app_data_dir/history.json`.
 pub fn load_history(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
     let path = app_data_dir(app)?.join(HISTORY_FILE);
@@ -304,6 +429,11 @@ pub fn remove_quarantine_item_by_id(
     Ok(Some(removed))
 }
 
+/// Devuelve la fecha local en formato ISO `YYYY-MM-DD`.
+pub fn current_day_key() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
 /// Devuelve la fecha y hora local formateada al estilo español (`dd/mm/aaaa, HH:mm`).
 pub fn format_timestamp_es() -> String {
     Local::now().format("%d/%m/%Y, %H:%M").to_string()
@@ -341,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atomic_json_roundtrip_and_default() {
+    fn atomic_json_roundtrip_and_default_v2() {
         let temp_dir = std::env::temp_dir().join(format!(
             "dtv-care-storage-test-{}-{}",
             std::process::id(),
@@ -355,14 +485,31 @@ mod tests {
 
         let initial: AppSettings = read_json_or_default(&file_path).expect("leer default");
         assert_eq!(initial, AppSettings::default());
+        assert_eq!(initial.theme, "light");
+        assert!(initial.auto_start_enabled);
+        assert!(initial.start_minimized);
+        assert!(initial.realtime_shield_enabled);
+        assert_eq!(initial.realtime_action, "quarantine");
+        assert_eq!(initial.eula_version, "2.0.0");
 
         let updated = AppSettings {
-            theme: "light".to_string(),
+            theme: "dark".to_string(),
+            auto_start_enabled: false,
+            start_minimized: false,
             usb_shield: false,
             minimize_to_tray: true,
+            notifications_enabled: true,
+            realtime_shield_enabled: true,
+            realtime_action: "alert".to_string(),
+            realtime_watched_dirs: vec!["/tmp/test".to_string()],
+            exclusions: vec![".iso".to_string()],
+            device_name: "PC Taller".to_string(),
+            google_client_id_override: None,
+            total_freed_bytes: 10_485_760,
+            total_cleanups_count: 2,
             eula_accepted: true,
             eula_version: CURRENT_EULA_VERSION.to_string(),
-            eula_accepted_at: Some("06/12/2026, 11:30".to_string()),
+            eula_accepted_at: Some("12/12/2026, 21:30".to_string()),
         };
         write_json_atomic(&file_path, &updated).expect("escribir atómico");
         let loaded: AppSettings = read_json_or_default(&file_path).expect("reemplazo atómico");
@@ -372,17 +519,21 @@ mod tests {
     }
 
     #[test]
-    fn settings_deserialize_v10_payload_without_eula_fields() {
+    fn settings_deserialize_v10_payload_with_v2_defaults() {
         let legacy_json = r#"{
-            "theme": "light",
+            "theme": "dark",
             "usbShield": false,
             "minimizeToTray": true
         }"#;
         let parsed: AppSettings =
             serde_json::from_str(legacy_json).expect("deserializar settings legacy");
-        assert_eq!(parsed.theme, "light");
+        assert_eq!(parsed.theme, "dark");
         assert!(!parsed.usb_shield);
         assert!(parsed.minimize_to_tray);
+        assert!(parsed.auto_start_enabled);
+        assert!(parsed.start_minimized);
+        assert!(parsed.realtime_shield_enabled);
+        assert_eq!(parsed.realtime_action, "quarantine");
         assert!(!parsed.eula_accepted);
         assert_eq!(parsed.eula_version, CURRENT_EULA_VERSION);
         assert_eq!(parsed.eula_accepted_at, None);
@@ -394,5 +545,22 @@ mod tests {
         assert_eq!(format_duration_es(14), "14 s");
         assert_eq!(format_duration_es(120), "2 min");
         assert_eq!(format_duration_es(102), "1 min 42 s");
+    }
+
+    #[test]
+    fn realtime_stats_resets_when_day_changes() {
+        let mut stats = RealtimePersistedStats {
+            day_key: "2020-01-01".to_string(),
+            files_protected_today: 42,
+            threats_blocked_today: 3,
+            threats_blocked_total: 10,
+            last_scanned_file: Some("archivo.pdf".to_string()),
+            last_scanned_at: Some("01/01/2020, 10:00".to_string()),
+        };
+        stats.normalize_for_today();
+        assert_eq!(stats.day_key, current_day_key());
+        assert_eq!(stats.files_protected_today, 0);
+        assert_eq!(stats.threats_blocked_today, 0);
+        assert_eq!(stats.threats_blocked_total, 10);
     }
 }

@@ -4,14 +4,19 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sysinfo::{DiskKind, Disks, System};
 use tauri::AppHandle;
 
+use crate::auth::AccountStatus;
 use crate::branding;
+use crate::network_diag::NetworkDiagReport;
+use crate::realtime_shield::RealtimeShieldStatus;
+use crate::startup_manager::StartupListReport;
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
 use crate::updater::{self, DependenciesReport};
 
@@ -207,6 +212,687 @@ pub struct DiskSmartInfo {
     pub is_basic_fallback: bool,
     /// Lista de atributos destacados para mostrar en Doctor PC.
     pub attributes: Vec<SmartAttribute>,
+}
+
+/// Elemento individual de la auditoría de seguridad (0–100 puntos).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityAuditItem {
+    pub id: String,
+    pub title: String,
+    pub status_label: String,
+    pub detail: String,
+    pub level: String,
+    pub points_earned: u8,
+    pub points_max: u8,
+    pub quick_action_id: Option<String>,
+    pub quick_action_label: Option<String>,
+}
+
+/// Resultado de la auditoría de seguridad en solo lectura del equipo (Puntuación 0–100).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityAuditReport {
+    pub score: u8,
+    pub level: String,
+    pub headline: String,
+    pub summary: String,
+    /// `"active"`, `"inactive"` o `"unknown"`.
+    pub firewall_status: String,
+    /// Solo Windows: `"active"`, `"inactive"`, `"unknown"` o `None` en Linux.
+    pub defender_status: Option<String>,
+    pub realtime_enabled: bool,
+    pub signatures_age_days: Option<u64>,
+    pub last_scan_days: Option<u64>,
+    pub items: Vec<SecurityAuditItem>,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeState {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+impl ProbeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Inactive => "inactive",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn parse_es_timestamp_age_days(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let naive = NaiveDateTime::parse_from_str(trimmed, "%d/%m/%Y, %H:%M").ok()?;
+    let local_dt = Local.from_local_datetime(&naive).single()?;
+    let delta = Local::now().signed_duration_since(local_dt);
+    Some(delta.num_days().max(0) as u64)
+}
+
+fn compute_signatures_age_days(deps: &DependenciesReport) -> Option<u64> {
+    if !deps.signatures_available {
+        return None;
+    }
+    let db_dir = Path::new(&deps.database_dir);
+    for name in ["daily.cld", "daily.cvd", "main.cld", "main.cvd"] {
+        let candidate = db_dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(elapsed) = SystemTime::now().duration_since(modified) {
+                    return Some(elapsed.as_secs() / 86_400);
+                }
+            }
+        }
+    }
+    parse_es_timestamp_age_days(&deps.signatures_updated_at)
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn probe_firewall_readonly() -> (ProbeState, String) {
+    if let Ok(out) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("systemctl")
+            .args(["is-active", "firewalld"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+            if txt == "active" {
+                return (
+                    ProbeState::Active,
+                    "Cortafuegos firewalld activo en este equipo.".to_string(),
+                );
+            }
+        }
+    }
+
+    if let Ok(ufw_conf) = std::fs::read_to_string("/etc/ufw/ufw.conf") {
+        let enabled = ufw_conf
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
+        if enabled {
+            return (
+                ProbeState::Active,
+                "Cortafuegos UFW habilitado en configuración.".to_string(),
+            );
+        }
+        return (
+            ProbeState::Inactive,
+            "UFW aparece deshabilitado en /etc/ufw/ufw.conf.".to_string(),
+        );
+    }
+
+    for svc in ["ufw", "nftables"] {
+        if let Ok(Ok(o)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new("systemctl")
+                .args(["is-active", svc])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+        {
+            let txt = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+            if txt == "active" {
+                return (
+                    ProbeState::Active,
+                    format!("Servicio de cortafuegos {svc} activo."),
+                );
+            }
+        }
+    }
+
+    (
+        ProbeState::Unknown,
+        "No se detectó un servicio firewalld/ufw activo o no hay permisos para consultarlo."
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn probe_firewall_readonly() -> (ProbeState, String) {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let mut enabled_profiles = 0u8;
+    let mut read_profiles = 0u8;
+
+    for sub in [
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+    ] {
+        if let Ok(key) = hklm.open_subkey_with_flags(sub, KEY_READ) {
+            if let Ok(val) = key.get_value::<u32, _>("EnableFirewall") {
+                read_profiles += 1;
+                if val == 1 {
+                    enabled_profiles += 1;
+                }
+            }
+        }
+    }
+
+    if read_profiles > 0 {
+        if enabled_profiles == read_profiles {
+            return (
+                ProbeState::Active,
+                "Firewall de Windows activo en los perfiles privado y público (solo lectura)."
+                    .to_string(),
+            );
+        }
+        if enabled_profiles == 0 {
+            return (
+                ProbeState::Inactive,
+                "El Firewall de Windows figura desactivado en la configuración del sistema."
+                    .to_string(),
+            );
+        }
+        return (
+            ProbeState::Active,
+            "Firewall de Windows activo parcialmente (al menos un perfil protegido)."
+                .to_string(),
+        );
+    }
+
+    let mut cmd = updater::new_tokio_command(Path::new("netsh.exe"));
+    cmd.args(["advfirewall", "show", "allprofiles", "state"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
+        let lower = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if lower.contains("on") || lower.contains("activado") {
+            return (
+                ProbeState::Active,
+                "Firewall de Windows activo según netsh advfirewall.".to_string(),
+            );
+        }
+        if lower.contains("off") || lower.contains("desactivado") {
+            return (
+                ProbeState::Inactive,
+                "Firewall de Windows desactivado según netsh advfirewall.".to_string(),
+            );
+        }
+    }
+
+    (
+        ProbeState::Unknown,
+        "No se pudo leer el estado del Firewall de Windows.".to_string(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn probe_defender_readonly() -> (Option<ProbeState>, String) {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let disabled_by_reg = hklm
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection",
+            KEY_READ,
+        )
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("DisableRealtimeMonitoring").ok());
+
+    let mut cmd = updater::new_tokio_command(Path::new("sc.exe"));
+    cmd.args(["query", "WinDefend"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let service_running = if let Ok(Ok(out)) =
+        tokio::time::timeout(Duration::from_secs(3), cmd.output()).await
+    {
+        let txt = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
+        if txt.contains("RUNNING") {
+            Some(true)
+        } else if txt.contains("STOPPED") {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if disabled_by_reg == Some(1) || service_running == Some(false) {
+        (
+            Some(ProbeState::Inactive),
+            "La protección en tiempo real de Windows Defender figura desactivada o detenida (consulta en solo lectura)."
+                .to_string(),
+        )
+    } else if service_running == Some(true) || disabled_by_reg == Some(0) {
+        (
+            Some(ProbeState::Active),
+            "Microsoft Windows Defender activo y conviviendo sin conflictos con DTV Care."
+                .to_string(),
+        )
+    } else {
+        (
+            Some(ProbeState::Unknown),
+            "Estado de Windows Defender no determinable sin permisos elevados.".to_string(),
+        )
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn probe_defender_readonly() -> (Option<ProbeState>, String) {
+    (None, String::new())
+}
+
+/// Calcula de forma determinista la Puntuación de Protección (0–100) y acciones rápidas de 1 clic.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_security_audit(
+    is_windows: bool,
+    clamscan_installed: bool,
+    signatures_available: bool,
+    signatures_age_days: Option<u64>,
+    last_scan_days: Option<u64>,
+    realtime_enabled: bool,
+    usb_shield: bool,
+    auto_start_enabled: bool,
+    firewall_state: ProbeState,
+    firewall_detail: &str,
+    defender_state: Option<ProbeState>,
+    defender_detail: &str,
+) -> SecurityAuditReport {
+    let mut items = Vec::new();
+    let mut score: u16 = 0;
+
+    // 1. Escudo en Tiempo Real (25 pts)
+    let rt_pts = if realtime_enabled { 25 } else { 0 };
+    score += rt_pts as u16;
+    items.push(SecurityAuditItem {
+        id: "realtime-shield".to_string(),
+        title: "Escudo en Tiempo Real".to_string(),
+        status_label: if realtime_enabled {
+            "Activo".to_string()
+        } else {
+            "Pausado".to_string()
+        },
+        detail: if realtime_enabled {
+            "Vigila Descargas, Escritorio, carpetas elegidas y unidades USB al instante.".to_string()
+        } else {
+            "El Escudo en Tiempo Real está pausado. Actívalo para bloquear amenazas al descargarse."
+                .to_string()
+        },
+        level: if realtime_enabled {
+            "emerald".to_string()
+        } else {
+            "rose".to_string()
+        },
+        points_earned: rt_pts,
+        points_max: 25,
+        quick_action_id: if realtime_enabled {
+            None
+        } else {
+            Some("enable_realtime_shield".to_string())
+        },
+        quick_action_label: if realtime_enabled {
+            None
+        } else {
+            Some("Activar Escudo".to_string())
+        },
+    });
+
+    // 2. Motor ClamAV y antigüedad de firmas (25 pts)
+    let (sig_pts, sig_status, sig_detail, sig_level, sig_action, sig_action_label) =
+        if !clamscan_installed {
+            (
+                0,
+                "Motor ausente".to_string(),
+                "Falta instalar ClamAV (clamscan / freshclam) para analizar amenazas.".to_string(),
+                "rose".to_string(),
+                Some("install_dependencies".to_string()),
+                Some("Instalar ClamAV".to_string()),
+            )
+        } else if !signatures_available {
+            (
+                0,
+                "Sin firmas".to_string(),
+                "No hay base de firmas ClamAV descargada todavía.".to_string(),
+                "rose".to_string(),
+                Some("update_signatures".to_string()),
+                Some("Descargar firmas".to_string()),
+            )
+        } else {
+            match signatures_age_days {
+                Some(days) if days <= 7 => (
+                    25,
+                    "Al día".to_string(),
+                    format!("Base de firmas actualizada (hace {days} día(s))."),
+                    "emerald".to_string(),
+                    None,
+                    None,
+                ),
+                Some(days) if days <= 21 => (
+                    15,
+                    "Actualizable".to_string(),
+                    format!("Las firmas tienen {days} días de antigüedad; conviene actualizarlas."),
+                    "amber".to_string(),
+                    Some("update_signatures".to_string()),
+                    Some("Actualizar firmas".to_string()),
+                ),
+                Some(days) => (
+                    5,
+                    "Desactualizadas".to_string(),
+                    format!("Las firmas llevan {days} días sin actualizarse."),
+                    "rose".to_string(),
+                    Some("update_signatures".to_string()),
+                    Some("Actualizar firmas".to_string()),
+                ),
+                None => (
+                    25,
+                    "Disponibles".to_string(),
+                    "Base de firmas ClamAV operativa.".to_string(),
+                    "emerald".to_string(),
+                    None,
+                    None,
+                ),
+            }
+        };
+    score += sig_pts as u16;
+    items.push(SecurityAuditItem {
+        id: "clamav-signatures".to_string(),
+        title: "Firmas Antivirus ClamAV".to_string(),
+        status_label: sig_status,
+        detail: sig_detail,
+        level: sig_level,
+        points_earned: sig_pts,
+        points_max: 25,
+        quick_action_id: sig_action,
+        quick_action_label: sig_action_label,
+    });
+
+    // 3. Fecha del último análisis antivirus (20 pts)
+    let (scan_pts, scan_status, scan_detail, scan_level, scan_action) = match last_scan_days {
+        Some(days) if days <= 7 => (
+            20,
+            "Reciente".to_string(),
+            if days == 0 {
+                "Último análisis realizado hoy.".to_string()
+            } else {
+                format!("Último análisis realizado hace {days} día(s).")
+            },
+            "emerald".to_string(),
+            None,
+        ),
+        Some(days) if days <= 30 => (
+            10,
+            "Recomendado".to_string(),
+            format!("Han pasado {days} días desde el último análisis manual."),
+            "amber".to_string(),
+            Some("run_quick_scan".to_string()),
+        ),
+        _ => (
+            0,
+            "Pendiente".to_string(),
+            "Todavía no hay ningún análisis reciente registrado.".to_string(),
+            "amber".to_string(),
+            Some("run_quick_scan".to_string()),
+        ),
+    };
+    score += scan_pts as u16;
+    items.push(SecurityAuditItem {
+        id: "last-scan".to_string(),
+        title: "Último Análisis Antivirus".to_string(),
+        status_label: scan_status,
+        detail: scan_detail,
+        level: scan_level,
+        points_earned: scan_pts,
+        points_max: 20,
+        quick_action_label: scan_action.as_ref().map(|_| "Analizar ahora".to_string()),
+        quick_action_id: scan_action,
+    });
+
+    // 4. Cortafuegos del sistema en solo lectura (15 pts)
+    let (fw_pts, fw_status, fw_level) = match firewall_state {
+        ProbeState::Active => (15, "Activo", "emerald"),
+        ProbeState::Unknown => (12, "No verificable", "amber"),
+        ProbeState::Inactive => (0, "Inactivo", "rose"),
+    };
+    score += fw_pts as u16;
+    items.push(SecurityAuditItem {
+        id: "firewall".to_string(),
+        title: "Cortafuegos del Sistema".to_string(),
+        status_label: fw_status.to_string(),
+        detail: firewall_detail.to_string(),
+        level: fw_level.to_string(),
+        points_earned: fw_pts,
+        points_max: 15,
+        quick_action_id: None,
+        quick_action_label: None,
+    });
+
+    // 5. Capa complementaria (15 pts): Windows Defender + Escudo USB en Windows, o Escudo USB + Inicio automático en Linux.
+    if is_windows {
+        let def_state = defender_state.unwrap_or(ProbeState::Unknown);
+        let (def_pts, def_status, def_level) = match def_state {
+            ProbeState::Active => (10, "Activo", "emerald"),
+            ProbeState::Unknown => (8, "No verificable", "amber"),
+            ProbeState::Inactive => (0, "Desactivado", "rose"),
+        };
+        score += def_pts as u16;
+        items.push(SecurityAuditItem {
+            id: "windows-defender".to_string(),
+            title: "Windows Defender (solo lectura)".to_string(),
+            status_label: def_status.to_string(),
+            detail: defender_detail.to_string(),
+            level: def_level.to_string(),
+            points_earned: def_pts,
+            points_max: 10,
+            quick_action_id: None,
+            quick_action_label: None,
+        });
+
+        let usb_pts = if usb_shield { 5 } else { 0 };
+        score += usb_pts as u16;
+        items.push(SecurityAuditItem {
+            id: "usb-shield".to_string(),
+            title: "Escudo USB Automático".to_string(),
+            status_label: if usb_shield {
+                "Activo".to_string()
+            } else {
+                "Desactivado".to_string()
+            },
+            detail: if usb_shield {
+                "Supervisa memorias USB y discos externos al conectarlos.".to_string()
+            } else {
+                "Activa el Escudo USB para proteger pendrives automáticamente.".to_string()
+            },
+            level: if usb_shield {
+                "emerald".to_string()
+            } else {
+                "amber".to_string()
+            },
+            points_earned: usb_pts,
+            points_max: 5,
+            quick_action_id: if usb_shield {
+                None
+            } else {
+                Some("enable_usb_shield".to_string())
+            },
+            quick_action_label: if usb_shield {
+                None
+            } else {
+                Some("Activar USB".to_string())
+            },
+        });
+    } else {
+        let usb_pts = if usb_shield { 10 } else { 0 };
+        score += usb_pts as u16;
+        items.push(SecurityAuditItem {
+            id: "usb-shield".to_string(),
+            title: "Escudo USB Automático".to_string(),
+            status_label: if usb_shield {
+                "Activo".to_string()
+            } else {
+                "Desactivado".to_string()
+            },
+            detail: if usb_shield {
+                "Supervisa memorias USB y discos externos al conectarlos.".to_string()
+            } else {
+                "Activa el Escudo USB para vigilar unidades externas al instante.".to_string()
+            },
+            level: if usb_shield {
+                "emerald".to_string()
+            } else {
+                "amber".to_string()
+            },
+            points_earned: usb_pts,
+            points_max: 10,
+            quick_action_id: if usb_shield {
+                None
+            } else {
+                Some("enable_usb_shield".to_string())
+            },
+            quick_action_label: if usb_shield {
+                None
+            } else {
+                Some("Activar USB".to_string())
+            },
+        });
+
+        let auto_pts = if auto_start_enabled { 5 } else { 0 };
+        score += auto_pts as u16;
+        items.push(SecurityAuditItem {
+            id: "autostart-guard".to_string(),
+            title: "Inicio Automático en Bandeja".to_string(),
+            status_label: if auto_start_enabled {
+                "Activo".to_string()
+            } else {
+                "Desactivado".to_string()
+            },
+            detail: if auto_start_enabled {
+                "DTV Care arranca silenciosamente para mantener el Escudo activo desde el primer minuto."
+                    .to_string()
+            } else {
+                "Activa el inicio automático para no dejar el equipo sin Escudo al reiniciar."
+                    .to_string()
+            },
+            level: if auto_start_enabled {
+                "emerald".to_string()
+            } else {
+                "amber".to_string()
+            },
+            points_earned: auto_pts,
+            points_max: 5,
+            quick_action_id: if auto_start_enabled {
+                None
+            } else {
+                Some("enable_autostart".to_string())
+            },
+            quick_action_label: if auto_start_enabled {
+                None
+            } else {
+                Some("Activar inicio".to_string())
+            },
+        });
+    }
+
+    let final_score = score.min(100) as u8;
+    let level = if final_score >= 85 {
+        "emerald"
+    } else if final_score >= 60 {
+        "amber"
+    } else {
+        "rose"
+    };
+    let headline = if final_score >= 95 {
+        "Protección excelente (al 100 %)"
+    } else if final_score >= 80 {
+        "Equipo bien protegido"
+    } else if final_score >= 60 {
+        "Protección mejorable"
+    } else {
+        "Atención: protección incompleta"
+    };
+    let summary = if final_score == 100 {
+        "Todas las capas de seguridad locales están activas y actualizadas.".to_string()
+    } else {
+        let pending = items.iter().filter(|i| i.points_earned < i.points_max).count();
+        format!(
+            "Puntuación actual: {final_score}/100 · {pending} punto(s) de mejora disponibles en 1 clic."
+        )
+    };
+
+    SecurityAuditReport {
+        score: final_score,
+        level: level.to_string(),
+        headline: headline.to_string(),
+        summary,
+        firewall_status: firewall_state.as_str().to_string(),
+        defender_status: defender_state.map(|s| s.as_str().to_string()),
+        realtime_enabled,
+        signatures_age_days,
+        last_scan_days,
+        items,
+        checked_at: storage::format_timestamp_es(),
+    }
+}
+
+/// Ejecuta la auditoría completa en solo lectura combinando ClamAV, historial, escudo y estado del SO.
+pub async fn collect_security_audit(
+    app: &AppHandle,
+    realtime_enabled: bool,
+    deps_opt: Option<&DependenciesReport>,
+    settings_opt: Option<&AppSettings>,
+    history_opt: Option<&[HistoryEntry]>,
+) -> Result<SecurityAuditReport, String> {
+    let settings = match settings_opt {
+        Some(s) => s.clone(),
+        None => storage::load_settings(app).unwrap_or_default(),
+    };
+    let history = match history_opt {
+        Some(h) => h.to_vec(),
+        None => storage::load_history(app).unwrap_or_default(),
+    };
+    let deps = match deps_opt {
+        Some(d) => d.clone(),
+        None => updater::check_dependencies(app).await?,
+    };
+
+    let ((fw_state, fw_detail), (def_state, def_detail)) =
+        tokio::join!(probe_firewall_readonly(), probe_defender_readonly());
+
+    let clamscan_installed = deps
+        .dependencies
+        .iter()
+        .any(|d| d.id == "clamscan" && d.installed);
+    let sig_age_days = compute_signatures_age_days(&deps);
+    let last_scan_days = history
+        .iter()
+        .find(|h| {
+            (h.entry_type == "scan" || h.entry_type == "eicar" || h.entry_type == "one-click")
+                && h.result != "rose"
+        })
+        .and_then(|h| parse_es_timestamp_age_days(&h.date));
+
+    Ok(compute_security_audit(
+        cfg!(target_os = "windows"),
+        clamscan_installed,
+        deps.signatures_available,
+        sig_age_days,
+        last_scan_days,
+        realtime_enabled,
+        settings.usb_shield,
+        settings.auto_start_enabled,
+        fw_state,
+        &fw_detail,
+        def_state,
+        &def_detail,
+    ))
 }
 
 /// Resultado completo de la inspección S.M.A.R.T. de las unidades del equipo.
@@ -1403,7 +2089,9 @@ async fn gather_elevated(
     result
 }
 
-/// Construye el informe técnico en texto plano con cabecera oficial de DTV Urquiza S.L.
+/// Construye el informe técnico en texto plano enriquecido con cabecera oficial de DTV Urquiza S.L.
+/// Nunca incluye tokens, códigos secretos ni credenciales.
+#[allow(clippy::too_many_arguments)]
 pub fn build_technician_report_text(
     metrics: &SystemMetrics,
     smart: &SmartReport,
@@ -1411,6 +2099,11 @@ pub fn build_technician_report_text(
     settings: &AppSettings,
     quarantine: &[QuarantineItem],
     history: &[HistoryEntry],
+    audit: Option<&SecurityAuditReport>,
+    realtime: Option<&RealtimeShieldStatus>,
+    network: Option<&NetworkDiagReport>,
+    startup: Option<&StartupListReport>,
+    account: Option<&AccountStatus>,
 ) -> String {
     let brand = branding::get_branding();
     let now = storage::format_timestamp_es();
@@ -1453,6 +2146,11 @@ pub fn build_technician_report_text(
             metrics.disk_free_gb, metrics.disk_total_gb, metrics.disk_used_gb
         ),
         format!("  Tiempo activo  : {}", metrics.uptime_label),
+        format!(
+            "  Limpieza acum. : {:.1} MB liberados en {} limpieza(s)",
+            settings.total_freed_bytes as f64 / (1024.0 * 1024.0),
+            settings.total_cleanups_count
+        ),
         String::new(),
         "2. ESPACIO LIBRE POR UNIDAD".to_string(),
         sub.clone(),
@@ -1505,8 +2203,51 @@ pub fn build_technician_report_text(
 
     lines.extend([
         String::new(),
-        "4. SEGURIDAD ANTIVIRUS Y DEPENDENCIAS".to_string(),
+        "4. PUNTUACIÓN DE PROTECCIÓN, ESCUDO EN TIEMPO REAL Y ANTIVIRUS".to_string(),
         sub.clone(),
+    ]);
+    if let Some(a) = audit {
+        lines.push(format!(
+            "  Puntuación     : {}/100 ({})",
+            a.score, a.headline
+        ));
+        lines.push(format!("  Cortafuegos    : {}", a.firewall_status));
+        if let Some(def) = &a.defender_status {
+            lines.push(format!("  Win. Defender  : {def} (solo lectura)"));
+        }
+        for item in &a.items {
+            lines.push(format!(
+                "  * {} [{}/{} pts]: {} — {}",
+                item.title, item.points_earned, item.points_max, item.status_label, item.detail
+            ));
+        }
+    }
+    if let Some(rt) = realtime {
+        lines.push(format!(
+            "  Escudo Real    : {} | Motor: {} | Acción: {}",
+            if rt.enabled { "ACTIVO" } else { "PAUSADO" },
+            rt.engine,
+            rt.action_mode
+        ));
+        lines.push(format!(
+            "  Actividad Hoy  : {} archivos protegidos | {} amenazas bloqueadas hoy ({} total)",
+            rt.files_protected_today, rt.threats_blocked_today, rt.threats_blocked_total
+        ));
+        lines.push(format!(
+            "  Vigilancia     : {} carpeta(s) base + {} USB | Exclusiones: {}",
+            rt.watched_folders.len(),
+            rt.usb_watched_folders.len(),
+            rt.exclusions_count
+        ));
+        if let Some(last_file) = &rt.last_scanned_file {
+            lines.push(format!(
+                "  Último archivo : {} ({})",
+                last_file,
+                rt.last_scanned_at.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    lines.extend([
         format!("  Último escaneo : {last_scan_text}"),
         format!(
             "  Firmas ClamAV  : {} ({})",
@@ -1537,7 +2278,92 @@ pub fn build_technician_report_text(
 
     lines.extend([
         String::new(),
-        format!("5. CUARENTENA (.dtvq) — {} elemento(s)", quarantine.len()),
+        "5. DIAGNÓSTICO DE RED".to_string(),
+        sub.clone(),
+    ]);
+    if let Some(net) = network {
+        lines.push(format!(
+            "  Estado global  : {} ({})",
+            net.status_label, net.headline
+        ));
+        lines.push(format!(
+            "  IP local / GW  : {} | Puerta de enlace: {}",
+            net.local_ip.as_deref().unwrap_or("N/D"),
+            net.gateway.as_deref().unwrap_or("N/D")
+        ));
+        lines.push(format!(
+            "  Resolución DNS : {} ({})",
+            if net.dns_ok { "Correcta" } else { "Con errores" },
+            net.dns_resolve_ms
+                .map(|m| format!("{m} ms"))
+                .unwrap_or_else(|| "N/D".to_string())
+        ));
+        for target in &net.targets {
+            lines.push(format!(
+                "  - {} ({}): {}",
+                target.name, target.host, target.detail
+            ));
+        }
+    } else {
+        lines.push("  (Diagnóstico de red no disponible)".to_string());
+    }
+
+    lines.extend([
+        String::new(),
+        "6. PROGRAMAS AL INICIO DEL EQUIPO".to_string(),
+        sub.clone(),
+    ]);
+    if let Some(st) = startup {
+        lines.push(format!(
+            "  Resumen        : {} entrada(s) totales, {} habilitada(s)",
+            st.total_count, st.enabled_count
+        ));
+        for item in st.items.iter().take(15) {
+            lines.push(format!(
+                "  - [{}] {} ({})",
+                if item.enabled { "ON" } else { "OFF" },
+                item.name,
+                item.location_label
+            ));
+        }
+    } else {
+        lines.push("  (Resumen de inicio no disponible)".to_string());
+    }
+
+    lines.extend([
+        String::new(),
+        "7. CUENTA VINCULADA DTV URQUIZA".to_string(),
+        sub.clone(),
+    ]);
+    if let Some(acc) = account {
+        lines.push(format!(
+            "  Estado cuenta  : {}",
+            if acc.linked {
+                if acc.linked_with_web {
+                    "Vinculada con dtvurquiza.com"
+                } else {
+                    "Sesión Google local (pendiente de API web)"
+                }
+            } else {
+                "No vinculada (uso 100 % local)"
+            }
+        ));
+        lines.push(format!("  Nombre equipo  : {}", acc.device_name));
+        if acc.linked {
+            if let Some(email) = &acc.email {
+                lines.push(format!("  Usuario        : {} ({email})", acc.name.as_deref().unwrap_or("Cliente")));
+            }
+            if let Some(linked_at) = &acc.linked_at {
+                lines.push(format!("  Vinculado el   : {linked_at}"));
+            }
+        }
+    } else {
+        lines.push("  Estado cuenta  : No vinculada (uso 100 % local)".to_string());
+    }
+
+    lines.extend([
+        String::new(),
+        format!("8. CUARENTENA (.dtvq) — {} elemento(s)", quarantine.len()),
         sub.clone(),
     ]);
     if quarantine.is_empty() {
@@ -1553,7 +2379,7 @@ pub fn build_technician_report_text(
 
     lines.extend([
         String::new(),
-        "6. ÚLTIMOS EVENTOS REGISTRADOS".to_string(),
+        "9. ÚLTIMOS EVENTOS REGISTRADOS".to_string(),
         sub,
     ]);
     if history.is_empty() {
@@ -1713,5 +2539,171 @@ mod tests {
         });
         assert!(smartctl_has_permission_error(Some(&denied), ""));
         assert!(!smartctl_has_permission_error(None, "Unknown USB bridge"));
+    }
+
+    #[test]
+    fn computes_security_audit_score_and_quick_actions() {
+        let perfect = compute_security_audit(
+            true,
+            true,
+            true,
+            Some(1),
+            Some(2),
+            true,
+            true,
+            true,
+            ProbeState::Active,
+            "Activo",
+            Some(ProbeState::Active),
+            "Defender OK",
+        );
+        assert_eq!(perfect.score, 100);
+        assert_eq!(perfect.level, "emerald");
+        assert!(perfect
+            .items
+            .iter()
+            .all(|i| i.quick_action_id.is_none()));
+
+        let degraded = compute_security_audit(
+            false,
+            true,
+            true,
+            Some(30),
+            None,
+            false,
+            false,
+            false,
+            ProbeState::Inactive,
+            "Inactivo",
+            None,
+            "",
+        );
+        assert!(degraded.score < 20);
+        assert_eq!(degraded.level, "rose");
+        assert!(degraded
+            .items
+            .iter()
+            .any(|i| i.quick_action_id.as_deref() == Some("enable_realtime_shield")));
+        assert!(degraded
+            .items
+            .iter()
+            .any(|i| i.quick_action_id.as_deref() == Some("update_signatures")));
+        assert!(degraded
+            .items
+            .iter()
+            .any(|i| i.quick_action_id.as_deref() == Some("run_quick_scan")));
+    }
+
+    #[test]
+    fn technician_report_includes_v2_sections_without_secrets() {
+        let metrics = SystemMetrics {
+            cpu_percent: 12,
+            ram_used_gb: 6.4,
+            ram_total_gb: 16.0,
+            disk_used_gb: 120.0,
+            disk_total_gb: 500.0,
+            disk_free_gb: 380.0,
+            volumes: vec![],
+            smart_summary_level: "emerald".to_string(),
+            smart_summary_text: "Óptimo".to_string(),
+            uptime_label: "2 h 10 min".to_string(),
+            os_name: "Fedora Linux".to_string(),
+            hostname: "pc-taller".to_string(),
+            cpu_model: "Ryzen".to_string(),
+        };
+        let smart = SmartReport {
+            disks: vec![],
+            overall_health: SmartHealthStatus::Optimal,
+            overall_level: "emerald".to_string(),
+            summary_text: "Óptimo".to_string(),
+            requires_elevation: false,
+            smartctl_available: true,
+            fallback_used: false,
+            notice: None,
+            raw_logs: vec![],
+            read_at: "12/12/2026, 21:00".to_string(),
+            elevated_read: false,
+        };
+        let deps = DependenciesReport {
+            dependencies: vec![],
+            signatures_available: true,
+            local_signatures_available: true,
+            using_system_fallback: false,
+            signatures_version: "28203".to_string(),
+            signatures_updated_at: "12/12/2026, 21:00".to_string(),
+            database_dir: "/tmp/db".to_string(),
+            freshclam_conf_path: "/tmp/freshclam.conf".to_string(),
+            platform: "linux".to_string(),
+        };
+        let audit = compute_security_audit(
+            false,
+            true,
+            true,
+            Some(0),
+            Some(0),
+            true,
+            true,
+            true,
+            ProbeState::Active,
+            "firewalld activo",
+            None,
+            "",
+        );
+        let rt = RealtimeShieldStatus {
+            enabled: true,
+            active_watching: true,
+            engine: "clamd".to_string(),
+            action_mode: "quarantine".to_string(),
+            watched_folders: vec!["/home/pepe/Descargas".to_string()],
+            usb_watched_folders: vec![],
+            exclusions_count: 1,
+            files_protected_today: 18,
+            threats_blocked_today: 0,
+            threats_blocked_total: 1,
+            last_scanned_file: Some("factura.pdf".to_string()),
+            last_scanned_at: Some("12/12/2026, 21:15".to_string()),
+            queue_depth: 0,
+            recent_events: vec![],
+        };
+        let acc = AccountStatus {
+            linked: true,
+            linked_with_web: true,
+            provider: Some("google".to_string()),
+            email: Some("cliente@dtvurquiza.com".to_string()),
+            name: Some("Cliente".to_string()),
+            avatar_url: None,
+            google_sub: None,
+            device_uuid: "uuid-test".to_string(),
+            device_name: "PC Taller".to_string(),
+            linked_at: Some("12/12/2026, 21:10".to_string()),
+            last_synced_at: None,
+            storage_backend: "keyring".to_string(),
+            google_oauth_configured: true,
+            api_base_url: "https://dtvurquiza.com".to_string(),
+            link_portal_url: "https://dtvurquiza.com/mi-cuenta/vincular-dtv-care".to_string(),
+            sync_notice: None,
+        };
+
+        let txt = build_technician_report_text(
+            &metrics,
+            &smart,
+            &deps,
+            &AppSettings::default(),
+            &[],
+            &[],
+            Some(&audit),
+            Some(&rt),
+            None,
+            None,
+            Some(&acc),
+        );
+        assert!(txt.contains("PUNTUACIÓN DE PROTECCIÓN, ESCUDO EN TIEMPO REAL Y ANTIVIRUS"));
+        assert!(txt.contains("100/100"));
+        assert!(txt.contains("DIAGNÓSTICO DE RED"));
+        assert!(txt.contains("PROGRAMAS AL INICIO DEL EQUIPO"));
+        assert!(txt.contains("CUENTA VINCULADA DTV URQUIZA"));
+        assert!(txt.contains("Vinculada con dtvurquiza.com"));
+        assert!(!txt.contains("Bearer"));
+        assert!(!txt.contains("refresh_token"));
     }
 }

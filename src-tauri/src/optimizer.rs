@@ -65,6 +65,14 @@ pub struct CleanupAnalysisReport {
     pub total_size_mb: f64,
     /// Cantidad total de archivos localizados.
     pub total_files: u64,
+    /// Espacio acumulado liberado históricamente por DTV Care (MB).
+    pub historical_freed_mb: f64,
+    /// Espacio acumulado liberado históricamente (bytes).
+    pub historical_freed_bytes: u64,
+    /// Número total de limpiezas completadas.
+    pub total_cleanups_count: u64,
+    /// Mensaje claro y amigable para el usuario.
+    pub friendly_message: String,
     /// Registros técnicos generados durante el análisis.
     pub raw_logs: Vec<String>,
 }
@@ -81,6 +89,14 @@ pub struct CleanupExecutionReport {
     pub deleted_files: u64,
     /// Archivos omitidos por estar bloqueados en uso o sin permisos.
     pub skipped_files: u64,
+    /// Espacio acumulado liberado históricamente por DTV Care (MB).
+    pub historical_freed_mb: f64,
+    /// Espacio acumulado liberado históricamente (bytes).
+    pub historical_freed_bytes: u64,
+    /// Número total de limpiezas completadas.
+    pub total_cleanups_count: u64,
+    /// Mensaje claro y amigable tras finalizar la limpieza.
+    pub friendly_message: String,
     /// Estado actualizado de las categorías tras la limpieza.
     pub categories: Vec<CleanupCategory>,
     /// Registros técnicos de la ejecución.
@@ -523,6 +539,56 @@ fn build_cleanup_targets(app: &AppHandle, category_id: &str) -> Vec<CleanupTarge
                 );
             }
         }
+        "installer-cache" => {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(t) = std::env::var_os("TEMP") {
+                    push_unique_target(
+                        &mut targets,
+                        &mut seen,
+                        PathBuf::from(t).join("WinGet"),
+                        TargetFilter::AllContents,
+                    );
+                }
+                if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                    push_unique_target(
+                        &mut targets,
+                        &mut seen,
+                        local.join("Temp").join("WinGet"),
+                        TargetFilter::AllContents,
+                    );
+                    push_unique_target(
+                        &mut targets,
+                        &mut seen,
+                        local.join("SquirrelTemp"),
+                        TargetFilter::AllContents,
+                    );
+                    push_unique_target(
+                        &mut targets,
+                        &mut seen,
+                        local.join("CrashDumps"),
+                        TargetFilter::AllContents,
+                    );
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            if let Some(home) = &home_dir {
+                let cache_root = home.join(".cache");
+                for candidate in [
+                    cache_root.join("flatpak").join("system-cache"),
+                    cache_root.join("gnome-software"),
+                    cache_root.join("Discover"),
+                    cache_root.join("pip").join("http-v2"),
+                ] {
+                    push_unique_target(
+                        &mut targets,
+                        &mut seen,
+                        candidate,
+                        TargetFilter::AllContents,
+                    );
+                }
+            }
+        }
         _ => {}
     }
 
@@ -802,6 +868,12 @@ fn category_metadata(id: &str) -> (&'static str, &'static str, &'static str, boo
             "Seguro: prohibido tocar contraseñas, cookies, sesiones o historial.",
             true,
         ),
+        "installer-cache" => (
+            "Cachés de instaladores y paquetes seguros",
+            "Restos temporales de instaladores WinGet, Squirrel, volcados y cachés de tiendas de aplicaciones.",
+            "Seguro: solo borra archivos de descarga ya instalados; no afecta a tus programas.",
+            true,
+        ),
         "trash-bin" => (
             "Papelera de reciclaje (opcional)",
             "Elementos eliminados anteriormente que siguen ocupando disco.",
@@ -815,12 +887,19 @@ fn category_metadata(id: &str) -> (&'static str, &'static str, &'static str, boo
 /// Analiza sin borrar cuánto espacio seguro se puede recuperar en las categorías permitidas.
 pub async fn analyze_cleanup(app: &AppHandle) -> Result<CleanupAnalysisReport, String> {
     let app_clone = app.clone();
+    let settings = storage::load_settings(app).unwrap_or_default();
 
     #[cfg(target_os = "windows")]
     let win_trash_stats = query_windows_recycle_bin(app).await;
 
     tokio::task::spawn_blocking(move || {
-        let ids = ["user-temp", "thumbnails", "browser-cache", "trash-bin"];
+        let ids = [
+            "user-temp",
+            "thumbnails",
+            "browser-cache",
+            "installer-cache",
+            "trash-bin",
+        ];
         let mut categories = Vec::with_capacity(ids.len());
         let mut total_bytes: u64 = 0;
         let mut total_files: u64 = 0;
@@ -879,10 +958,24 @@ pub async fn analyze_cleanup(app: &AppHandle) -> Result<CleanupAnalysisReport, S
             });
         }
 
+        let total_size_mb = bytes_to_mb_rounded(total_bytes);
+        let friendly_message = if total_files == 0 || total_size_mb <= 0.1 {
+            "Tu equipo está muy limpio: apenas hay temporales recuperables en este momento."
+                .to_string()
+        } else {
+            format!(
+                "Se han localizado {total_size_mb:.1} MB seguros para liberar en {total_files} archivo(s), sin tocar documentos ni contraseñas."
+            )
+        };
+
         Ok(CleanupAnalysisReport {
             categories,
-            total_size_mb: bytes_to_mb_rounded(total_bytes),
+            total_size_mb,
             total_files,
+            historical_freed_mb: bytes_to_mb_rounded(settings.total_freed_bytes),
+            historical_freed_bytes: settings.total_freed_bytes,
+            total_cleanups_count: settings.total_cleanups_count,
+            friendly_message,
             raw_logs: logs,
         })
     })
@@ -922,7 +1015,13 @@ pub async fn execute_cleanup(
         let mut skipped_files: u64 = 0;
         let mut logs = Vec::new();
 
-        for id in ["user-temp", "thumbnails", "browser-cache", "trash-bin"] {
+        for id in [
+            "user-temp",
+            "thumbnails",
+            "browser-cache",
+            "installer-cache",
+            "trash-bin",
+        ] {
             if !selected_set.contains(id) {
                 continue;
             }
@@ -975,17 +1074,22 @@ pub async fn execute_cleanup(
 
     let (freed_bytes, deleted_files, skipped_files, mut logs) = report;
     let freed_mb = bytes_to_mb_rounded(freed_bytes);
+    let updated_settings = storage::record_cleanup_freed_bytes(app, freed_bytes)
+        .unwrap_or_else(|_| storage::load_settings(app).unwrap_or_default());
 
     let reanalyzed = analyze_cleanup(app).await?;
     logs.extend(reanalyzed.raw_logs);
 
     let elapsed = storage::format_duration_es(started.elapsed().as_secs());
-    let summary = if skipped_files > 0 {
+    let friendly_message = if skipped_files > 0 {
         format!(
-            "{freed_mb:.1} MB liberados ({deleted_files} archivos borrados · {skipped_files} en uso omitidos)"
+            "Limpieza completada: {freed_mb:.1} MB liberados ({deleted_files} archivos borrados · {skipped_files} en uso omitidos de forma segura)"
         )
+    } else if deleted_files > 0 {
+        format!("Limpieza completada: {freed_mb:.1} MB liberados en carpetas seguras ({deleted_files} archivos)")
     } else {
-        format!("{freed_mb:.1} MB liberados en carpetas seguras ({deleted_files} archivos)")
+        "No fue necesario borrar archivos adicionales; las rutas seleccionadas ya estaban limpias."
+            .to_string()
     };
 
     let _ = storage::append_history(
@@ -995,7 +1099,7 @@ pub async fn execute_cleanup(
             date: storage::format_timestamp_es(),
             entry_type: "cleanup".to_string(),
             title: "Limpieza segura del equipo".to_string(),
-            summary,
+            summary: friendly_message.clone(),
             result: "emerald".to_string(),
             duration_label: elapsed,
         },
@@ -1006,6 +1110,10 @@ pub async fn execute_cleanup(
         freed_bytes,
         deleted_files,
         skipped_files,
+        historical_freed_mb: bytes_to_mb_rounded(updated_settings.total_freed_bytes),
+        historical_freed_bytes: updated_settings.total_freed_bytes,
+        total_cleanups_count: updated_settings.total_cleanups_count,
+        friendly_message,
         categories: reanalyzed.categories,
         raw_logs: logs,
     })
@@ -2115,5 +2223,14 @@ old-pkg.x86_64 1.0 updates\n";
         assert!(outside_secret.is_file(), "no debe seguir ni borrar symlinks");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installer_cache_category_has_safe_spanish_metadata() {
+        let (name, desc, note, default_selected) = category_metadata("installer-cache");
+        assert!(name.contains("instaladores"));
+        assert!(!desc.is_empty());
+        assert!(note.contains("Seguro"));
+        assert!(default_selected);
     }
 }

@@ -1,4 +1,4 @@
-//! Comandos IPC de Tauri v2 expuestos al frontend React de DTV Care.
+//! Comandos IPC de Tauri v2 expuestos al frontend React de DTV Care v2.0.0.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,22 +9,30 @@ use std::time::Instant;
 use chrono::Local;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::auth::{self, AccountStatus, AuthFlowState, SendReportResult};
 use crate::branding::{self, BrandingInfo};
-use crate::health::{self, HealthState, SmartHealthStatus, SmartReport, SystemMetrics};
+use crate::health::{
+    self, HealthState, SecurityAuditReport, SmartHealthStatus, SmartReport, SystemMetrics,
+};
+use crate::network_diag::{self, NetworkDiagReport};
 use crate::optimizer::{
     self, AppsScanReport, AppsUpgradeResult, CleanupAnalysisReport, CleanupExecutionReport,
 };
 use crate::quarantine;
+use crate::realtime_shield::{RealtimeShieldState, RealtimeShieldStatus};
 use crate::scanner::{self, EicarTestResult, ScanMode, ScanOutcome, ScannerState};
+use crate::startup_manager::{self, StartupListReport};
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
 use crate::updater::{
     self, AppReleaseInfo, DepInstallState, DependenciesReport, FreshclamState,
     InstallDependenciesResult,
 };
 use crate::usb_monitor::UsbMonitorState;
+use crate::TrayMenuHandles;
 
 const EVENT_ONE_CLICK_PROGRESS: &str = "one-click-progress";
 const SMART_CACHE_TTL_SECS: u64 = 600;
@@ -82,15 +90,10 @@ impl Drop for OneClickGuard {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OneClickProgressEvent {
-    /// Indica si la revisión sigue ejecutándose.
     pub running: bool,
-    /// Porcentaje global acumulado (0-100).
     pub progress: u8,
-    /// Descripción legible del paso actual.
     pub current_step: String,
-    /// Índice del paso actual (1 a 3).
     pub step_index: u8,
-    /// Número total de pasos encadenados.
     pub total_steps: u8,
 }
 
@@ -98,23 +101,14 @@ pub struct OneClickProgressEvent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OneClickCheckResult {
-    /// Semáforo resultante (`emerald`, `amber` o `rose`).
     pub level: String,
-    /// Resumen global legible para mostrar en Inicio.
     pub summary: String,
-    /// Fecha y hora formateada de finalización.
     pub completed_at: String,
-    /// Métricas del sistema actualizadas.
     pub metrics: SystemMetrics,
-    /// Diagnóstico S.M.A.R.T. actualizado.
     pub smart_report: SmartReport,
-    /// Análisis de espacio recuperable actualizado.
     pub cleanup_report: CleanupAnalysisReport,
-    /// Indica si el análisis antivirus rápido fue omitido por falta de binario/firmas.
     pub scan_skipped_reason: Option<String>,
-    /// Número de archivos inspeccionados en el análisis rápido.
     pub scanned_files: u64,
-    /// Amenazas aisladas durante la revisión.
     pub threats_found: u32,
 }
 
@@ -122,10 +116,32 @@ pub struct OneClickCheckResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportReportResult {
-    /// Indica si el usuario guardó el informe (`false` si canceló el diálogo).
     pub saved: bool,
-    /// Ruta absoluta del archivo `.txt` generado.
     pub path: Option<String>,
+}
+
+fn sync_runtime_with_settings(
+    app: &AppHandle,
+    settings: &AppSettings,
+    usb_monitor: &UsbMonitorState,
+    tray_settings: &TraySettingsState,
+    realtime_shield: &RealtimeShieldState,
+    tray_menu: &TrayMenuHandles,
+) {
+    usb_monitor.set_enabled(settings.usb_shield);
+    usb_monitor.set_notifications_enabled(settings.notifications_enabled);
+    tray_settings.set_minimize_to_tray(settings.minimize_to_tray);
+    realtime_shield.apply_settings(settings);
+    tray_menu.update_shield_labels(settings.realtime_shield_enabled);
+
+    if settings.eula_accepted {
+        let autostart = app.autolaunch();
+        if settings.auto_start_enabled {
+            let _ = autostart.enable();
+        } else {
+            let _ = autostart.disable();
+        }
+    }
 }
 
 /// Devuelve los metadatos corporativos y de marca de DTV Care.
@@ -146,18 +162,55 @@ pub fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
     storage::load_settings(&app)
 }
 
-/// Guarda las preferencias en `settings.json` y sincroniza el Escudo USB y la bandeja del sistema.
+/// Guarda las preferencias en `settings.json` y sincroniza todos los servicios en segundo plano.
 #[tauri::command]
 pub fn save_settings(
     app: AppHandle,
     usb_monitor: State<'_, UsbMonitorState>,
     tray_settings: State<'_, TraySettingsState>,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    tray_menu: State<'_, TrayMenuHandles>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     storage::save_settings(&app, &settings)?;
-    usb_monitor.set_enabled(settings.usb_shield);
-    tray_settings.set_minimize_to_tray(settings.minimize_to_tray);
+    sync_runtime_with_settings(
+        &app,
+        &settings,
+        &usb_monitor,
+        &tray_settings,
+        &realtime_shield,
+        &tray_menu,
+    );
     Ok(settings)
+}
+
+/// Restablece las preferencias a los valores de fábrica conservando la aceptación del EULA vigente.
+#[tauri::command]
+pub fn reset_default_settings(
+    app: AppHandle,
+    usb_monitor: State<'_, UsbMonitorState>,
+    tray_settings: State<'_, TraySettingsState>,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    tray_menu: State<'_, TrayMenuHandles>,
+) -> Result<AppSettings, String> {
+    let current = storage::load_settings(&app).unwrap_or_default();
+    let mut defaults = AppSettings::default();
+    defaults.eula_accepted = current.eula_accepted;
+    defaults.eula_version = current.eula_version;
+    defaults.eula_accepted_at = current.eula_accepted_at;
+    defaults.total_freed_bytes = current.total_freed_bytes;
+    defaults.total_cleanups_count = current.total_cleanups_count;
+
+    storage::save_settings(&app, &defaults)?;
+    sync_runtime_with_settings(
+        &app,
+        &defaults,
+        &usb_monitor,
+        &tray_settings,
+        &realtime_shield,
+        &tray_menu,
+    );
+    Ok(defaults)
 }
 
 /// Activa o desactiva el Escudo USB en segundo plano y persiste el cambio.
@@ -172,6 +225,169 @@ pub fn set_usb_shield(
     storage::save_settings(&app, &settings)?;
     usb_monitor.set_enabled(enabled);
     Ok(settings)
+}
+
+/// Consulta el estado real registrado en el sistema operativo de `tauri-plugin-autostart`.
+#[tauri::command]
+pub fn get_autostart_status(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("No se pudo consultar el inicio automático del sistema: {e}"))
+}
+
+/// Activa o desactiva el inicio automático del sistema (`--minimized`) y lo guarda en `settings.json`.
+#[tauri::command]
+pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<AppSettings, String> {
+    let autostart = app.autolaunch();
+    if enabled {
+        autostart
+            .enable()
+            .map_err(|e| format!("No se pudo activar el inicio automático: {e}"))?;
+    } else {
+        autostart
+            .disable()
+            .map_err(|e| format!("No se pudo desactivar el inicio automático: {e}"))?;
+    }
+    let mut settings = storage::load_settings(&app)?;
+    settings.auto_start_enabled = enabled;
+    storage::save_settings(&app, &settings)?;
+    Ok(settings)
+}
+
+/// Devuelve el estado y estadísticas en vivo del Escudo en Tiempo Real.
+#[tauri::command]
+pub fn get_realtime_shield_status(
+    realtime_shield: State<'_, RealtimeShieldState>,
+) -> RealtimeShieldStatus {
+    realtime_shield.status()
+}
+
+/// Activa o pausa en caliente el Escudo en Tiempo Real y actualiza bandeja y ajustes.
+#[tauri::command]
+pub fn set_realtime_shield_enabled(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    tray_menu: State<'_, TrayMenuHandles>,
+    enabled: bool,
+) -> Result<RealtimeShieldStatus, String> {
+    let mut settings = storage::load_settings(&app)?;
+    settings.realtime_shield_enabled = enabled;
+    storage::save_settings(&app, &settings)?;
+    realtime_shield.apply_settings(&settings);
+    tray_menu.update_shield_labels(enabled);
+    Ok(realtime_shield.status())
+}
+
+/// Añade una carpeta adicional a la vigilancia del Escudo en Tiempo Real.
+#[tauri::command]
+pub fn add_realtime_watched_dir(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    path: String,
+) -> Result<AppSettings, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() || !PathBuf::from(&trimmed).is_dir() {
+        return Err("Selecciona una carpeta existente para vigilar en tiempo real.".to_string());
+    }
+    let mut settings = storage::load_settings(&app)?;
+    if !settings
+        .realtime_watched_dirs
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&trimmed))
+    {
+        settings.realtime_watched_dirs.push(trimmed);
+        storage::save_settings(&app, &settings)?;
+        realtime_shield.apply_settings(&settings);
+    }
+    Ok(settings)
+}
+
+/// Quita una carpeta adicional vigilada del Escudo en Tiempo Real.
+#[tauri::command]
+pub fn remove_realtime_watched_dir(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    path: String,
+) -> Result<AppSettings, String> {
+    let mut settings = storage::load_settings(&app)?;
+    settings.realtime_watched_dirs.retain(|p| p != &path);
+    storage::save_settings(&app, &settings)?;
+    realtime_shield.apply_settings(&settings);
+    Ok(settings)
+}
+
+/// Añade una ruta o extensión a la lista de Exclusiones (Escudo en Tiempo Real y escáner).
+#[tauri::command]
+pub fn add_exclusion(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    pattern: String,
+) -> Result<AppSettings, String> {
+    let trimmed = pattern.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Escribe una ruta, carpeta o extensión válida (ej. .iso o *.log).".to_string());
+    }
+    let mut settings = storage::load_settings(&app)?;
+    if !settings
+        .exclusions
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(&trimmed))
+    {
+        settings.exclusions.push(trimmed);
+        storage::save_settings(&app, &settings)?;
+        realtime_shield.apply_settings(&settings);
+    }
+    Ok(settings)
+}
+
+/// Elimina una regla de la lista de Exclusiones.
+#[tauri::command]
+pub fn remove_exclusion(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+    pattern: String,
+) -> Result<AppSettings, String> {
+    let mut settings = storage::load_settings(&app)?;
+    settings.exclusions.retain(|e| e != &pattern);
+    storage::save_settings(&app, &settings)?;
+    realtime_shield.apply_settings(&settings);
+    Ok(settings)
+}
+
+/// Lista programas configurados en el arranque del usuario (HKCU/Startup en Windows; ~/.config/autostart en Linux).
+#[tauri::command]
+pub async fn list_startup_items() -> Result<StartupListReport, String> {
+    tokio::task::spawn_blocking(startup_manager::list_startup_items)
+        .await
+        .map_err(|e| format!("Error interno leyendo programas al inicio: {e}"))?
+}
+
+/// Habilita o deshabilita una entrada de inicio del usuario de forma segura.
+#[tauri::command]
+pub async fn set_startup_item_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<StartupListReport, String> {
+    tokio::task::spawn_blocking(move || startup_manager::set_startup_item_enabled(&app, &id, enabled))
+        .await
+        .map_err(|e| format!("Error interno actualizando programa al inicio: {e}"))?
+}
+
+/// Ejecuta el diagnóstico completo de red (DNS, latencias, IP local, puerta de enlace y consejos).
+#[tauri::command]
+pub async fn run_network_diagnostics() -> NetworkDiagReport {
+    network_diag::run_network_diagnostics().await
+}
+
+/// Ejecuta la auditoría de seguridad en solo lectura del equipo y devuelve Puntuación 0–100.
+#[tauri::command]
+pub async fn get_security_audit(
+    app: AppHandle,
+    realtime_shield: State<'_, RealtimeShieldState>,
+) -> Result<SecurityAuditReport, String> {
+    let rt_enabled = realtime_shield.status().enabled;
+    health::collect_security_audit(&app, rt_enabled, None, None, None).await
 }
 
 /// Devuelve el historial cronológico almacenado en `history.json`.
@@ -326,8 +542,7 @@ pub fn get_cached_smart_report(health_state: State<'_, HealthState>) -> Option<S
     health_state.cached_smart_report()
 }
 
-/// Lee S.M.A.R.T. bajo demanda (clic del usuario). Si `refresh` es `false` y hay caché de sesión, la devuelve
-/// sin volver a pedir contraseña; si no, lee con `smartctl` y eleva solo ese comando si es imprescindible.
+/// Lee S.M.A.R.T. bajo demanda (clic del usuario).
 #[tauri::command]
 pub async fn get_smart_health(
     app: AppHandle,
@@ -480,7 +695,6 @@ pub async fn run_one_click_check(
             }
         }
         Ok::<(u64, u32, Option<String>), String>((scanned_files, threats_found, scan_skipped_reason))
-
     };
 
     emit_one_click(
@@ -531,7 +745,6 @@ pub async fn run_one_click_check(
     };
 
     if threats_found > 0 && smart_report.overall_health != SmartHealthStatus::Critical {
-        // Amenazas aisladas en cuarentena requieren atención/verificación en Historial y Cuarentena
         level = "amber";
     }
 
@@ -585,21 +798,39 @@ pub async fn run_one_click_check(
     })
 }
 
-/// Genera y guarda mediante `tauri-plugin-dialog` el informe `.txt` para el técnico SAT de DTV Urquiza.
-#[tauri::command]
-pub async fn export_technician_report(
-    app: AppHandle,
-    health_state: State<'_, HealthState>,
-) -> Result<ExportReportResult, String> {
+async fn compose_full_technician_report(
+    app: &AppHandle,
+    health_state: &HealthState,
+    realtime_shield: &RealtimeShieldState,
+) -> Result<(String, SecurityAuditReport, SmartReport, NetworkDiagReport, usize), String> {
     let smart = match health_state.cached_smart_report() {
         Some(cached) => cached,
-        None => health::collect_smart_report(&app, &health_state, false).await?,
+        None => health::collect_smart_report(app, health_state, false).await?,
     };
-    let metrics = health::collect_system_metrics(&health_state).await?;
-    let deps = updater::check_dependencies(&app).await?;
-    let settings = storage::load_settings(&app)?;
-    let quarantine_items = quarantine::list_quarantine_items(&app)?;
-    let history_items = storage::load_history(&app)?;
+    let settings = storage::load_settings(app)?;
+    let quarantine_items = quarantine::list_quarantine_items(app)?;
+    let history_items = storage::load_history(app)?;
+    let rt_status = realtime_shield.status();
+    let account = auth::get_account_status(app).ok();
+
+    let (metrics_res, deps_res, network, startup_res) = tokio::join!(
+        health::collect_system_metrics(health_state),
+        updater::check_dependencies(app),
+        network_diag::run_network_diagnostics(),
+        tokio::task::spawn_blocking(startup_manager::list_startup_items)
+    );
+    let metrics = metrics_res?;
+    let deps = deps_res?;
+    let startup = startup_res.ok().and_then(Result::ok);
+
+    let audit = health::collect_security_audit(
+        app,
+        rt_status.enabled,
+        Some(&deps),
+        Some(&settings),
+        Some(&history_items),
+    )
+    .await?;
 
     let report_content = health::build_technician_report_text(
         &metrics,
@@ -608,7 +839,31 @@ pub async fn export_technician_report(
         &settings,
         &quarantine_items,
         &history_items,
+        Some(&audit),
+        Some(&rt_status),
+        Some(&network),
+        startup.as_ref(),
+        account.as_ref(),
     );
+
+    Ok((
+        report_content,
+        audit,
+        smart,
+        network,
+        quarantine_items.len(),
+    ))
+}
+
+/// Genera y guarda mediante `tauri-plugin-dialog` el informe `.txt` enriquecido para el técnico SAT.
+#[tauri::command]
+pub async fn export_technician_report(
+    app: AppHandle,
+    health_state: State<'_, HealthState>,
+    realtime_shield: State<'_, RealtimeShieldState>,
+) -> Result<ExportReportResult, String> {
+    let (report_content, _, _, _, _) =
+        compose_full_technician_report(&app, &health_state, &realtime_shield).await?;
 
     let default_name = format!(
         "dtv-care-informe-tecnico-{}.txt",
@@ -651,4 +906,73 @@ pub async fn export_technician_report(
         saved: true,
         path: Some(dest_path.to_string_lossy().to_string()),
     })
+}
+
+/// Devuelve el estado de la cuenta vinculada Google / `dtvurquiza.com`.
+#[tauri::command]
+pub fn get_account_status(app: AppHandle) -> Result<AccountStatus, String> {
+    auth::get_account_status(&app)
+}
+
+/// Inicia sesión con Google OAuth 2.0 + PKCE en navegador externo y vincula con `dtvurquiza.com`.
+#[tauri::command]
+pub async fn start_google_login(
+    app: AppHandle,
+    auth_flow: State<'_, AuthFlowState>,
+) -> Result<AccountStatus, String> {
+    auth::start_google_oauth_login(&app, &auth_flow).await
+}
+
+/// Cancela un flujo de inicio de sesión con Google en curso.
+#[tauri::command]
+pub async fn cancel_google_login(auth_flow: State<'_, AuthFlowState>) -> Result<bool, String> {
+    Ok(auth::cancel_google_oauth_login(&auth_flow).await)
+}
+
+/// Vincula este equipo mediante código de 6 dígitos generado en `dtvurquiza.com`.
+#[tauri::command]
+pub async fn link_account_with_code(
+    app: AppHandle,
+    code: String,
+) -> Result<AccountStatus, String> {
+    auth::link_with_dtv_code(&app, &code).await
+}
+
+/// Sincroniza el nombre del equipo y preferencias seleccionadas con `dtvurquiza.com`.
+#[tauri::command]
+pub async fn sync_account_preferences(app: AppHandle) -> Result<AccountStatus, String> {
+    auth::sync_account_preferences(&app).await
+}
+
+/// Envía el informe técnico enriquecido `.txt` a la cuenta del cliente en `dtvurquiza.com`.
+#[tauri::command]
+pub async fn send_report_to_dtv_account(
+    app: AppHandle,
+    health_state: State<'_, HealthState>,
+    realtime_shield: State<'_, RealtimeShieldState>,
+) -> Result<SendReportResult, String> {
+    let (report_text, audit, smart, network, quarantine_count) =
+        compose_full_technician_report(&app, &health_state, &realtime_shield).await?;
+    auth::send_technical_report(
+        &app,
+        &report_text,
+        audit.score,
+        &smart.overall_level,
+        &network.status_label,
+        realtime_shield.status().enabled,
+        quarantine_count,
+    )
+    .await
+}
+
+/// Cierra la sesión localmente borrando tokens almacenados en keyring / bóveda cifrada.
+#[tauri::command]
+pub fn logout_account(app: AppHandle) -> Result<AccountStatus, String> {
+    auth::logout_account(&app)
+}
+
+/// Desvincula el equipo tanto en `dtvurquiza.com` como en el almacén local.
+#[tauri::command]
+pub async fn unlink_device(app: AppHandle) -> Result<AccountStatus, String> {
+    auth::unlink_device(&app).await
 }
