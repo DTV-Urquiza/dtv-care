@@ -1,17 +1,25 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permisos predeterminados para la ventana principal de DTV Care",
+  "description": "Permisos mínimos para la ventana principal de DTV Care v2.1.0",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "autostart:default",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
     "autostart:allow-is-enabled",
-    "dialog:default",
+    "dialog:allow-open",
     "notification:default",
-    "opener:default",
-    "shell:default"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://dtvurquiza.com" },
+        { "url": "https://dtvurquiza.com/*" },
+        { "url": "https://wa.me/34657914376" },
+        { "url": "https://wa.me/34657914376*" },
+        { "url": "tel:+34657914376" },
+        { "url": "https://github.com/DTV-Urquiza/dtv-care" },
+        { "url": "https://github.com/DTV-Urquiza/dtv-care*" },
+        { "url": "https://accounts.google.com/*" }
+      ]
+    }
   ]
 }

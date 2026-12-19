@@ -11,7 +11,7 @@ Options -Indexes
     # Bloquear acceso web directo a archivos sensibles de configuración
     RewriteRule ^config(\.example)?\.php$ - [F,L]
 
-    # Rutas limpias compatibles con DTV Care v2.0.0:
+    # Rutas limpias compatibles con DTV Care v2.1.0:
     # POST /api/dtv-care/auth/google
     # POST /api/dtv-care/auth/generate-link-code
     # POST /api/dtv-care/auth/link-code

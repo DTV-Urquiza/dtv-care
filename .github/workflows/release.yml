@@ -94,24 +94,58 @@ jobs:
           DTV_GOOGLE_CLIENT_ID: ${{ secrets.DTV_GOOGLE_CLIENT_ID }}
         with:
           tagName: v__VERSION__
-          releaseName: 'v__VERSION__ — DTV Care (Escudo en Tiempo Real, Cuenta DTV y Doctor PC Pro)'
+          releaseName: 'v__VERSION__ — DTV Care (Piloto Automático SHA-256, Drivers Seguros y Hardware)'
           releaseBody: |
-            ## DTV Care v__VERSION__ — Escudo en Tiempo Real, Cuenta DTV y Doctor PC Pro
+            ## DTV Care v__VERSION__ — Piloto Automático SHA-256, Blindaje AppSec, Drivers Seguros y Chequeo de Hardware
 
-            Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla*).
+            Desarrollado por **DTV Urquiza S.L.** (*Servicio Técnico de Informática y Electrónica — Sevilla · Tel. 657 914 376*).
 
             ### Novedades destacadas
-            - **Escudo en Tiempo Real:** vigila Descargas, Escritorio, carpetas propias y unidades USB mediante eventos del sistema (sin polling), con cola única, `clamdscan` si el demonio está activo, notificación inmediata y cuarentena `.dtvq` automática (o solo avisar). Todo se procesa 100 % en local y convive con Windows Defender sin modificarlo.
-            - **Inicio automático y bandeja del sistema:** arranque silencioso con `--minimized` y menú con estado del Escudo, Abrir, Revisión Rápida, Pausar/Reanudar y Salir.
-            - **Doctor PC Pro:** Programas al inicio, Diagnóstico de red (Óptima / Lenta / Sin conexión), Auditoría de seguridad con Puntuación de Protección 0–100, caché de instaladores en Limpieza Segura y contador histórico de espacio liberado.
-            - **Cuenta de Google opcional (OAuth 2.0 + PKCE)** vinculada con `dtvurquiza.com`, tokens en el llavero del sistema y envío del informe técnico a tu cuenta. Incluye el kit `web-integration/` (SQL + PHP + guía).
-            - **Modo Claro por defecto** con opción Oscuro y Seguir al sistema, Ajustes en pestañas y EULA/Privacidad v2.0.0.
+            - **Actualización 100 % automática verificada por SHA-256:** descarga y valida byte a byte el instalador frente a `SHA256SUMS.txt` (solo dominios HTTPS oficiales de GitHub), actualiza firmas ClamAV cada 6 horas y ejecuta mantenimiento semanal seguro en modo Piloto Automático.
+            - **Escudo en Tiempo Real "Cero Configuración":** protege automáticamente Escritorio, Descargas, Documentos, Imágenes, Vídeos, particiones secundarias y unidades USB (con auto-escaneo al conectar y protección ante límites `inotify`).
+            - **Drivers Seguros anti-BSOD:** solo fuentes oficiales (Windows Update WHQL / LVFS `fwupdmgr`), Punto de Restauración obligatorio previo en Windows y bloqueo automático de drivers críticos (GPU, NVMe/SATA/RAID, BIOS/UEFI).
+            - **Chequeo Completo de Hardware en 1 clic:** CPU, test rápido de integridad RAM, Discos S.M.A.R.T., Batería, Temperaturas, GPU y Periféricos (con prueba de altavoces y aviso directo a DTV Urquiza S.L. en caso de desgaste o fallo).
+            - **Blindaje de Seguridad AppSec:** CSP estricta en Tauri v2, permisos mínimos en `capabilities/default.json`, eliminación de `tauri-plugin-shell`, prevención de command injection/argument injection/symlinks/path traversal y verificación criptográfica RS256 JWKS en `web-integration/`.
+            - **Interfaz rediseñada de nivel comercial:** 5 pilares claros, medidor circular de Puntuación de Protección, Revisión Inteligente de 4 fases y Ajustes simplificados con bloque desplegable para técnicos.
 
-            ### Instaladores
+            ### Instaladores y verificación de integridad
             - **Windows (x64):** `.msi` y `.exe` (NSIS) con ClamAV portátil y `smartctl.exe` integrados.
             - **Linux (x64):** `.deb` y `.AppImage` (el `.rpm` para Fedora se genera en local).
+            - **Integridad:** verifica los hashes en **`SHA256SUMS.txt`**.
 
-            Consulta la [documentación y Wiki del proyecto](https://github.com/DTV-Urquiza/dtv-care/wiki) o contacta con soporte técnico en [dtvurquiza.com](https://dtvurquiza.com).
+            Consulta la [documentación y Wiki del proyecto](https://github.com/DTV-Urquiza/dtv-care/wiki) o contacta con soporte técnico en [dtvurquiza.com](https://dtvurquiza.com) / Tel. **657 914 376**.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.tauri_args }}
+
+  publish-checksums:
+    name: Generar y publicar SHA256SUMS.txt
+    needs: [publish-tauri]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar instaladores de la release y generar SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p checksums_work
+          cd checksums_work
+          gh release download "$TAG" --repo "$REPO" \
+            --pattern '*.exe' \
+            --pattern '*.msi' \
+            --pattern '*.deb' \
+            --pattern '*.AppImage'
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          echo "Instaladores descargados: $count"
+          if [ "$count" -lt 4 ]; then
+            echo "ERROR: Se esperaban al menos 4 instaladores (.exe, .msi, .deb, .AppImage)." >&2
+            ls -la
+            exit 1
+          fi
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+          gh release upload "$TAG" ../SHA256SUMS.txt --repo "$REPO" --clobber

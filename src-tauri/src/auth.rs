@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 
 use crate::branding;
+use crate::security;
 use crate::storage::{self, AppSettings, HistoryEntry};
 
 const ACCOUNT_FILE: &str = "account.json";
@@ -371,20 +372,27 @@ fn clear_secrets(app: &AppHandle) {
     }
 }
 
-/// Parsea la petición HTTP GET del callback local `/auth/callback?code=...&state=...` y valida `state`.
+/// Parsea la petición HTTP GET del callback local `/auth/callback?code=...&state=...` y valida `state` en tiempo constante.
 pub fn parse_oauth_callback_request(http_request: &str, expected_state: &str) -> Result<String, String> {
     let first_line = http_request
         .lines()
         .next()
         .ok_or_else(|| "Petición de callback vacía.".to_string())?;
-    let target = first_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts
+        .next()
         .ok_or_else(|| "Ruta de callback OAuth inválida.".to_string())?;
+    if method != "GET" {
+        return Err("Método HTTP no permitido en el callback OAuth.".to_string());
+    }
 
-    let (_, query) = target
+    let (path, query) = target
         .split_once('?')
         .ok_or_else(|| "El callback de Google no incluyó parámetros de autorización.".to_string())?;
+    if path != "/auth/callback" {
+        return Err("Ruta de callback OAuth no autorizada.".to_string());
+    }
 
     let mut code: Option<String> = None;
     let mut state: Option<String> = None;
@@ -405,13 +413,16 @@ pub fn parse_oauth_callback_request(http_request: &str, expected_state: &str) ->
     }
 
     if let Some(err) = oauth_error {
-        return Err(format!("Autorización cancelada o denegada por Google ({err})."));
+        return Err(format!(
+            "Autorización cancelada o denegada por Google ({}).",
+            security::sanitize_error_snippet(&err, 64)
+        ));
     }
 
     let received_state = state.ok_or_else(|| {
         "Falta el parámetro de seguridad 'state' en la respuesta de Google.".to_string()
     })?;
-    if received_state != expected_state {
+    if !security::constant_time_eq(received_state.as_bytes(), expected_state.as_bytes()) {
         return Err(
             "El parámetro de seguridad 'state' no coincide. Por seguridad se anuló el inicio de sesión."
                 .to_string(),
@@ -429,6 +440,8 @@ fn build_callback_html(success: bool, title: &str, message: &str) -> String {
     } else {
         "Error de vinculación"
     };
+    let safe_title = security::escape_html(title);
+    let safe_message = security::escape_html(message);
 
     format!(
         r#"<!doctype html>
@@ -451,8 +464,8 @@ fn build_callback_html(success: bool, title: &str, message: &str) -> String {
   <div class="card">
     <div class="logo">DTV</div><br/>
     <span class="pill">{badge}</span>
-    <h1>{title}</h1>
-    <p>{message}</p>
+    <h1>{safe_title}</h1>
+    <p>{safe_message}</p>
     <p class="foot">DTV Care · DTV Urquiza S.L. (Sevilla). Esta pestaña se cerrará automáticamente.</p>
   </div>
   <script>setTimeout(function(){{ window.close(); }}, 2200);</script>
@@ -464,7 +477,7 @@ fn build_callback_html(success: bool, title: &str, message: &str) -> String {
 async fn write_http_html(socket: &mut tokio::net::TcpStream, status_line: &str, html: &str) {
     let bytes = html.as_bytes();
     let resp = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\r\n\r\n",
         bytes.len()
     );
     let _ = socket.write_all(resp.as_bytes()).await;
@@ -675,7 +688,8 @@ pub async fn start_google_oauth_login(
         let code = token_resp.status().as_u16();
         let body = token_resp.text().await.unwrap_or_default();
         return Err(format!(
-            "Google rechazó el intercambio del código OAuth (HTTP {code}): {body}"
+            "Google rechazó el intercambio del código OAuth (HTTP {code}): {}",
+            security::sanitize_error_snippet(&body, 220)
         ));
     }
 
@@ -715,7 +729,6 @@ pub async fn start_google_oauth_login(
     if let Some(id_token) = tokens.id_token.as_deref() {
         let payload = serde_json::json!({
             "idToken": id_token,
-            "accessToken": tokens.access_token,
             "sub": profile.sub,
             "email": profile.email,
             "name": profile.name,
@@ -748,7 +761,8 @@ pub async fn start_google_oauth_login(
                 if status == 401 || status == 403 {
                     let msg = resp.text().await.unwrap_or_default();
                     return Err(format!(
-                        "dtvurquiza.com rechazó la validación de cuenta (HTTP {status}): {msg}"
+                        "dtvurquiza.com rechazó la validación de cuenta (HTTP {status}): {}",
+                        security::sanitize_error_snippet(&msg, 220)
                     ));
                 }
                 sync_notice = Some(format!(
@@ -856,7 +870,8 @@ pub async fn link_with_dtv_code(app: &AppHandle, raw_code: &str) -> Result<Accou
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         return Err(format!(
-            "No se pudo vincular con el código (HTTP {code}): {text}"
+            "No se pudo vincular con el código (HTTP {code}): {}",
+            security::sanitize_error_snippet(&text, 220)
         ));
     }
 
@@ -1023,7 +1038,8 @@ pub async fn send_technical_report(
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         return Err(format!(
-            "dtvurquiza.com devolvió error al recibir el informe (HTTP {code}): {text}"
+            "dtvurquiza.com devolvió error al recibir el informe (HTTP {code}): {}",
+            security::sanitize_error_snippet(&text, 220)
         ));
     }
 
@@ -1188,5 +1204,15 @@ mod tests {
 
         let denied_req = "GET /auth/callback?error=access_denied&state=abc123XYZ HTTP/1.1\r\n\r\n";
         assert!(parse_oauth_callback_request(denied_req, "abc123XYZ").is_err());
+
+        let post_req = "POST /auth/callback?code=abc&state=abc123XYZ HTTP/1.1\r\n\r\n";
+        assert!(parse_oauth_callback_request(post_req, "abc123XYZ").is_err());
+
+        let wrong_path = "GET /otro?code=abc&state=abc123XYZ HTTP/1.1\r\n\r\n";
+        assert!(parse_oauth_callback_request(wrong_path, "abc123XYZ").is_err());
+
+        let html = build_callback_html(false, "<script>x</script>", "<b>msg</b>");
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(!html.contains("<script>x</script>"));
     }
 }

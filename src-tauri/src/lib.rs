@@ -1,14 +1,17 @@
-//! Núcleo principal de DTV Care v2.0.0 (Tauri v2).
+//! Núcleo principal de DTV Care v2.1.0 (Tauri v2).
 
 pub mod auth;
 pub mod branding;
 pub mod commands;
+pub mod driver_updater;
+pub mod hardware_check;
 pub mod health;
 pub mod network_diag;
 pub mod optimizer;
 pub mod quarantine;
 pub mod realtime_shield;
 pub mod scanner;
+pub mod security;
 pub mod startup_manager;
 pub mod storage;
 pub mod updater;
@@ -133,6 +136,7 @@ fn setup_system_tray(app: &AppHandle, shield_enabled: bool) -> tauri::Result<()>
                 }
             }
             TRAY_ID_QUIT => {
+                updater::trigger_pending_update_on_exit(app);
                 app.exit(0);
             }
             _ => {}
@@ -172,10 +176,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .manage(scanner::ScannerState::default())
         .manage(updater::FreshclamState::default())
         .manage(updater::DepInstallState::default())
+        .manage(updater::AppUpdateState::default())
+        .manage(driver_updater::DriverUpdaterState::default())
+        .manage(hardware_check::HardwareCheckState::default())
         .manage(health::HealthState::default())
         .manage(commands::OneClickState::default())
         .manage(commands::TraySettingsState::new(true))
@@ -232,6 +238,8 @@ pub fn run() {
                 rt_state.inner().clone(),
             );
 
+            updater::start_autopilot_schedulers(handle.clone());
+
             let has_minimized_arg = std::env::args().any(|arg| arg == "--minimized");
             let start_silently =
                 has_minimized_arg && settings.start_minimized && settings.eula_accepted && tray_ok;
@@ -247,6 +255,8 @@ pub fn run() {
                 if tray_state.should_minimize_on_close() {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    updater::trigger_pending_update_on_exit(window.app_handle());
                 }
             }
         })
@@ -275,6 +285,15 @@ pub fn run() {
             commands::install_missing_dependencies,
             commands::update_clamav_signatures,
             commands::check_app_release,
+            commands::get_app_update_status,
+            commands::download_and_verify_app_update,
+            commands::apply_verified_update,
+            commands::check_driver_updates,
+            commands::install_safe_drivers,
+            commands::open_system_restore,
+            commands::run_hardware_check,
+            commands::get_cached_hardware_report,
+            commands::run_weekly_maintenance_now,
             commands::start_scan,
             commands::cancel_scan,
             commands::create_eicar_test_file,

@@ -3,6 +3,28 @@
 Todos los cambios relevantes de **DTV Care** se documentan en este archivo.
 El formato sigue la especificación [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto utiliza [Versionado Semántico (SemVer)](https://semver.org/lang/es/).
 
+## [2.1.0] - 2026-12-19
+
+### Seguridad (Auditoría y Blindaje AppSec)
+- **CSP estricta** activada en `src-tauri/tauri.conf.json` (script de tema movido a `public/theme-init.js`).
+- **Mínimo privilegio en Tauri v2:** eliminado `tauri-plugin-shell` (sin uso) y restringido `src-tauri/capabilities/default.json` exclusivamente a permisos mínimos y lista blanca exacta de URLs en `opener:allow-open-url` (reflejada también en `src/services/dtvApi.ts`).
+- **Nuevo módulo `src-tauri/src/security.rs`:** validadores estrictos contra *command/argument injection* (dispositivos `/dev/sd*`, `/dev/nvme*`, tipos S.M.A.R.T., IDs de paquete, GUIDs, nombres de archivo), *path traversal*, *symlinks*/TOCTOU, protección de rutas del sistema al restaurar cuarentena, permisos Unix `0o700`/`0o600`, comparación en tiempo constante, escape HTML y redacción de tokens en errores.
+- **Hardening de `health.rs`, `updater.rs`, `scanner.rs`, `optimizer.rs`, `realtime_shield.rs`, `quarantine.rs`, `startup_manager.rs` y `storage.rs`:** eliminada toda interpolación en `sh -c` y PowerShell, añadido separador `--` antes de rutas/paquetes, y reemplazo de `curl`/`powershell` por cliente `reqwest` HTTPS con política de redirecciones restringida a dominios de GitHub.
+- **OAuth y `web-integration/`:** callback estricto `GET /auth/callback` con `state` en tiempo constante, escape HTML y cabeceras `nosniff`/CSP; eliminado `accessToken` innecesario del POST; verificación criptográfica **RS256 JWKS** de Google en `dtv-care-auth.php` con caché de 1 h, prevención de secuestro de cuenta por `google_sub`, validación de `deviceUuid` en `dtv-care-reports.php` y CORS estricto (HTTP 403 ante orígenes no autorizados).
+- **`npm audit`:** 0 vulnerabilidades. Detalle completo en `SECURITY.md`.
+
+### Añadido
+- **Actualización 100 % automática verificada por SHA-256 (`updater.rs` + `release.yml`):** generación automática de `SHA256SUMS.txt` en cada release, comprobación cada 12 h (45 s tras arrancar), verificación SHA-256 byte a byte (borrando el archivo si falla), autoactualización silenciosa NSIS `/S` en Windows, `pkexec dnf/apt install` o reemplazo atómico `.AppImage` con `.bak` en Linux.
+- **Piloto Automático:** firmas ClamAV cada 6 h (30 s tras arrancar) y mantenimiento semanal seguro (`winget upgrade --all` / `flatpak update -y` + limpieza temporal).
+- **Escudo en Tiempo Real cero configuración (`realtime_shield.rs` + `usb_monitor.rs`):** vigila automáticamente Escritorio, Descargas, Documentos, Imágenes, Vídeos, particiones secundarias y USB en caliente (con auto-escaneo y degradación segura ante límite `inotify`, preservando `/run/media/*`).
+- **Drivers Seguros anti-BSOD (`driver_updater.rs`):** fuentes oficiales exclusivamente (Windows Update WHQL / Linux LVFS `fwupdmgr` + repos). Bloqueo por doble barrera de drivers críticos (GPU, NVMe/SATA/RAID, BIOS/UEFI). Punto de Restauración obligatorio previo en Windows (aborta si falla) y botón para abrir `rstrui.exe`.
+- **Chequeo Completo de Hardware (`hardware_check.rs`):** 7 bloques (CPU/WHEA, RAM con test seguro de 64 MB, Discos S.M.A.R.T. + espacio < 10 %, Batería real o aviso neutral de sobremesa, Temperaturas > 80 °C / > 90 °C, GPU y Periféricos con prueba de altavoces Web Audio) y tarjeta CTA con teléfono `657 914 376`, WhatsApp pre-rellenado e informe `.txt`.
+- **Teléfono corporativo `657 914 376` (`tel:+34657914376`)** integrado en branding, barra superior, modal de soporte, alertas de hardware/drivers e informes `.txt`.
+- **Tests unitarios:** ampliados a 50 tests en Rust cubriendo SHA-256, anti-command-injection, anti-path-traversal, barrera anti-BSOD, hardware/batería/temperaturas/RAM, WhatsApp y selección automática de unidades.
+
+### Cambiado
+- **Rediseño integral de interfaz (estándar comercial):** 5 pilares (*Inicio*, *Protección*, *Mantenimiento y Hardware*, *Actividad y Cuarentena*, *Ajustes*), barra superior contextual con pastilla de Piloto Automático y ayuda directa, medidor circular animado, stepper de 4 fases en Revisión Inteligente, cuadrícula Bento y Ajustes simplificados con bloque desplegable *«Opciones avanzadas (para técnicos)»*.
+
 ## [2.0.0] - 2026-12-12
 
 ### Añadido

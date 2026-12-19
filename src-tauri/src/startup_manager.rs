@@ -296,6 +296,12 @@ fn collect_linux_startup_items() -> Result<Vec<StartupItem>, String> {
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
             continue;
         }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -504,11 +510,16 @@ pub fn set_startup_item_enabled(
             "No se pudo resolver la carpeta ~/.config/autostart/.".to_string()
         })?;
         let path = dir.join(file_name);
-        if path.is_file() {
-            let current_content = fs::read_to_string(&path)
-                .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
-            let updated = update_desktop_entry_hidden(&current_content, enabled);
-            write_text_atomic(&path, &updated)?;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err("Por seguridad no se modifican enlaces simbólicos en autostart.".to_string());
+            }
+            if meta.is_file() {
+                let current_content = fs::read_to_string(&path)
+                    .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
+                let updated = update_desktop_entry_hidden(&current_content, enabled);
+                write_text_atomic(&path, &updated)?;
+            }
         }
     }
 

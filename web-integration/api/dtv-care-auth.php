@@ -41,7 +41,13 @@ function load_config_and_pdo(): array
 
     $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
     $allowed = is_array($cfg['allowed_origins'] ?? null) ? $cfg['allowed_origins'] : [];
-    if ($origin !== '' && in_array($origin, $allowed, true)) {
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header('Referrer-Policy: no-referrer');
+    if ($origin !== '') {
+        if (!in_array($origin, $allowed, true)) {
+            json_response(403, ['ok' => false, 'message' => 'Origen CORS no autorizado.']);
+        }
         header("Access-Control-Allow-Origin: {$origin}");
         header('Vary: Origin');
     }
@@ -122,10 +128,147 @@ function extract_bearer_token(): ?string
 }
 
 /**
- * Verifica el `id_token` oficial de Google usando `oauth2.googleapis.com/tokeninfo`.
- * Valida emisor (`iss`), audiencia (`aud` === `google_client_id`), caducidad (`exp`) y `email_verified`.
+ * Decodifica Base64URL sin padding.
+ */
+function base64url_decode_strict(string $input): string|false
+{
+    $remainder = strlen($input) % 4;
+    if ($remainder !== 0) {
+        $input .= str_repeat('=', 4 - $remainder);
+    }
+    return base64_decode(strtr($input, '-_', '+/'), true);
+}
+
+/**
+ * Codifica una longitud ASN.1 DER.
+ */
+function asn1_encode_length(int $length): string
+{
+    if ($length < 0x80) {
+        return chr($length);
+    }
+    $bytes = ltrim(pack('N', $length), "\x00");
+    return chr(0x80 | strlen($bytes)) . $bytes;
+}
+
+/**
+ * Convierte un módulo (`n`) y exponente (`e`) RSA de JWKS a formato PEM SubjectPublicKeyInfo.
+ */
+function rsa_jwk_to_pem(string $nB64u, string $eB64u): ?string
+{
+    $modulus = base64url_decode_strict($nB64u);
+    $exponent = base64url_decode_strict($eB64u);
+    if ($modulus === false || $exponent === false || $modulus === '' || $exponent === '') {
+        return null;
+    }
+
+    if (ord($modulus[0]) > 0x7f) {
+        $modulus = "\x00" . $modulus;
+    }
+    if (ord($exponent[0]) > 0x7f) {
+        $exponent = "\x00" . $exponent;
+    }
+
+    $modDer = "\x02" . asn1_encode_length(strlen($modulus)) . $modulus;
+    $expDer = "\x02" . asn1_encode_length(strlen($exponent)) . $exponent;
+    $rsaPubSeq = "\x30" . asn1_encode_length(strlen($modDer . $expDer)) . $modDer . $expDer;
+    $bitString = "\x03" . asn1_encode_length(strlen($rsaPubSeq) + 1) . "\x00" . $rsaPubSeq;
+    // OID 1.2.840.113549.1.1.1 (rsaEncryption) + NULL
+    $algId = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+    $spki = "\x30" . asn1_encode_length(strlen($algId . $bitString)) . $algId . $bitString;
+
+    return "-----BEGIN PUBLIC KEY-----\n"
+        . chunk_split(base64_encode($spki), 64, "\n")
+        . "-----END PUBLIC KEY-----\n";
+}
+
+/**
+ * Obtiene y cachea durante 1 hora las claves públicas JWKS oficiales de Google.
  *
- * @return array<string, mixed>
+ * @return array<int, array<string, mixed>>
+ */
+function fetch_google_jwks(bool $forceRefresh = false): array
+{
+    $cacheFile = rtrim(sys_get_temp_dir(), '/\\') . '/dtv_care_google_jwks_v3.json';
+    if (!$forceRefresh && is_file($cacheFile) && (time() - (int) filemtime($cacheFile)) < 3600) {
+        $cached = json_decode((string) file_get_contents($cacheFile), true);
+        if (is_array($cached) && isset($cached['keys']) && is_array($cached['keys'])) {
+            return $cached['keys'];
+        }
+    }
+
+    $ch = curl_init('https://www.googleapis.com/oauth2/v3/certs');
+    if ($ch === false) {
+        return [];
+    }
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_HTTPHEADER => ['Accept: application/json'],
+    ]);
+    $body = curl_exec($ch);
+    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($body === false || $httpCode !== 200) {
+        return [];
+    }
+    $decoded = json_decode((string) $body, true);
+    if (!is_array($decoded) || !isset($decoded['keys']) || !is_array($decoded['keys'])) {
+        return [];
+    }
+    @file_put_contents($cacheFile, (string) $body, LOCK_EX);
+    return $decoded['keys'];
+}
+
+/**
+ * Valida las claims estrictas de un `id_token` de Google (`iss`, `aud`, `exp`, `iat`, `email_verified`, `sub`, `email`).
+ *
+ * @param array<string, mixed> $claims
+ * @return array<string, string>
+ */
+function validate_google_claims(array $claims, string $expectedClientId): array
+{
+    $aud = (string) ($claims['aud'] ?? '');
+    $iss = (string) ($claims['iss'] ?? '');
+    $exp = (int) ($claims['exp'] ?? 0);
+    $iat = (int) ($claims['iat'] ?? 0);
+    $emailVerified = filter_var($claims['email_verified'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    $sub = trim((string) ($claims['sub'] ?? ''));
+    $email = strtolower(trim((string) ($claims['email'] ?? '')));
+
+    if ($aud === '' || !hash_equals($expectedClientId, $aud)) {
+        json_response(401, ['ok' => false, 'message' => 'El token Google no pertenece a esta aplicación (aud inválido).']);
+    }
+    if (!in_array($iss, ['accounts.google.com', 'https://accounts.google.com'], true)) {
+        json_response(401, ['ok' => false, 'message' => 'Emisor de token Google no autorizado.']);
+    }
+    $now = time();
+    if ($exp < $now - 30) {
+        json_response(401, ['ok' => false, 'message' => 'El token Google ha caducado.']);
+    }
+    if ($iat > $now + 60) {
+        json_response(401, ['ok' => false, 'message' => 'Marca temporal iat de Google inválida.']);
+    }
+    if (!$emailVerified || $sub === '' || $email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        json_response(401, ['ok' => false, 'message' => 'La cuenta de Google no tiene un correo verificado válido.']);
+    }
+
+    return [
+        'sub' => $sub,
+        'email' => $email,
+        'name' => trim((string) ($claims['name'] ?? '')),
+        'avatar_url' => trim((string) ($claims['picture'] ?? '')),
+    ];
+}
+
+/**
+ * Verifica criptográficamente el `id_token` RS256 de Google usando JWKS oficiales (`openssl_verify`).
+ * Solo usa `tokeninfo` por POST si OpenSSL no está disponible en el hosting.
+ *
+ * @return array<string, string>
  */
 function verify_google_id_token(string $idToken, string $expectedClientId): array
 {
@@ -136,12 +279,68 @@ function verify_google_id_token(string $idToken, string $expectedClientId): arra
         ]);
     }
 
-    $url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' . rawurlencode($idToken);
-    $ch = curl_init($url);
+    if (function_exists('openssl_verify')) {
+        $segments = explode('.', $idToken);
+        if (count($segments) !== 3) {
+            json_response(401, ['ok' => false, 'message' => 'Formato JWT de Google inválido.']);
+        }
+        [$headerB64, $payloadB64, $sigB64] = $segments;
+        $headerRaw = base64url_decode_strict($headerB64);
+        $payloadRaw = base64url_decode_strict($payloadB64);
+        $sigRaw = base64url_decode_strict($sigB64);
+        if ($headerRaw === false || $payloadRaw === false || $sigRaw === false) {
+            json_response(401, ['ok' => false, 'message' => 'Codificación JWT de Google inválida.']);
+        }
+        $header = json_decode($headerRaw, true);
+        $claims = json_decode($payloadRaw, true);
+        if (!is_array($header) || !is_array($claims)) {
+            json_response(401, ['ok' => false, 'message' => 'Contenido JWT de Google malformado.']);
+        }
+        if (($header['alg'] ?? '') !== 'RS256') {
+            json_response(401, ['ok' => false, 'message' => 'Algoritmo JWT no permitido (se exige RS256).']);
+        }
+        $kid = (string) ($header['kid'] ?? '');
+        if ($kid === '') {
+            json_response(401, ['ok' => false, 'message' => 'Falta identificador de clave (kid) en el token Google.']);
+        }
+
+        $matchingJwk = null;
+        foreach ([false, true] as $forceRefresh) {
+            $keys = fetch_google_jwks($forceRefresh);
+            foreach ($keys as $jwk) {
+                if (($jwk['kid'] ?? '') === $kid && ($jwk['kty'] ?? '') === 'RSA') {
+                    $matchingJwk = $jwk;
+                    break 2;
+                }
+            }
+        }
+        if (!is_array($matchingJwk)) {
+            json_response(401, ['ok' => false, 'message' => 'Clave pública de Google no encontrada para verificar firma.']);
+        }
+        $pem = rsa_jwk_to_pem((string) ($matchingJwk['n'] ?? ''), (string) ($matchingJwk['e'] ?? ''));
+        if ($pem === null) {
+            json_response(500, ['ok' => false, 'message' => 'No se pudo construir la clave pública RSA de Google.']);
+        }
+        $signed = $headerB64 . '.' . $payloadB64;
+        $verified = openssl_verify($signed, $sigRaw, $pem, OPENSSL_ALGO_SHA256);
+        if ($verified !== 1) {
+            json_response(401, ['ok' => false, 'message' => 'Firma criptográfica del token Google inválida.']);
+        }
+        return validate_google_claims($claims, $expectedClientId);
+    }
+
+    // Respaldo únicamente si la extensión PHP OpenSSL no existe en el servidor
+    $ch = curl_init('https://oauth2.googleapis.com/tokeninfo');
+    if ($ch === false) {
+        json_response(500, ['ok' => false, 'message' => 'No se pudo inicializar verificación HTTPS de Google.']);
+    }
     curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => http_build_query(['id_token' => $idToken]),
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT => 10,
         CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_HTTPHEADER => ['Accept: application/json'],
     ]);
     $body = curl_exec($ch);
@@ -151,38 +350,11 @@ function verify_google_id_token(string $idToken, string $expectedClientId): arra
     if ($body === false || $httpCode !== 200) {
         json_response(401, ['ok' => false, 'message' => 'Token de Google inválido o expirado.']);
     }
-
     $claims = json_decode((string) $body, true);
     if (!is_array($claims)) {
         json_response(401, ['ok' => false, 'message' => 'No se pudieron leer las claims del token Google.']);
     }
-
-    $aud = (string) ($claims['aud'] ?? '');
-    $iss = (string) ($claims['iss'] ?? '');
-    $exp = (int) ($claims['exp'] ?? 0);
-    $emailVerified = filter_var($claims['email_verified'] ?? false, FILTER_VALIDATE_BOOLEAN);
-    $sub = trim((string) ($claims['sub'] ?? ''));
-    $email = strtolower(trim((string) ($claims['email'] ?? '')));
-
-    if ($aud !== $expectedClientId) {
-        json_response(401, ['ok' => false, 'message' => 'El token Google no pertenece a esta aplicación (aud inválido).']);
-    }
-    if (!in_array($iss, ['accounts.google.com', 'https://accounts.google.com'], true)) {
-        json_response(401, ['ok' => false, 'message' => 'Emisor de token Google no autorizado.']);
-    }
-    if ($exp < time() - 30) {
-        json_response(401, ['ok' => false, 'message' => 'El token Google ha caducado.']);
-    }
-    if (!$emailVerified || $sub === '' || $email === '') {
-        json_response(401, ['ok' => false, 'message' => 'La cuenta de Google no tiene un correo verificado válido.']);
-    }
-
-    return [
-        'sub' => $sub,
-        'email' => $email,
-        'name' => trim((string) ($claims['name'] ?? '')),
-        'avatar_url' => trim((string) ($claims['picture'] ?? '')),
-    ];
+    return validate_google_claims($claims, $expectedClientId);
 }
 
 /**
@@ -242,7 +414,7 @@ switch ($action) {
         $deviceUuid = trim((string) ($input['deviceUuid'] ?? ''));
         $deviceName = trim((string) ($input['deviceName'] ?? 'Equipo DTV Care'));
         $osName = trim((string) ($input['osName'] ?? ''));
-        $appVersion = trim((string) ($input['appVersion'] ?? '2.0.0'));
+        $appVersion = trim((string) ($input['appVersion'] ?? '2.1.0'));
         $preferences = is_array($input['preferences'] ?? null) ? $input['preferences'] : [];
 
         if ($idToken === '' || !preg_match('/^[0-9a-f\-]{36}$/i', $deviceUuid)) {
@@ -253,11 +425,16 @@ switch ($action) {
 
         $pdo->beginTransaction();
         try {
-            $find = $pdo->prepare('SELECT id FROM dtv_users WHERE google_sub = :sub OR email = :email LIMIT 1');
+            $find = $pdo->prepare('SELECT id, google_sub FROM dtv_users WHERE google_sub = :sub OR email = :email LIMIT 1');
             $find->execute([':sub' => $google['sub'], ':email' => $google['email']]);
             $existing = $find->fetch();
 
             if ($existing) {
+                $existingSub = (string) ($existing['google_sub'] ?? '');
+                if ($existingSub !== '' && !hash_equals($existingSub, $google['sub'])) {
+                    $pdo->rollBack();
+                    json_response(409, ['ok' => false, 'message' => 'El correo electrónico ya está asociado a otra identidad de Google.']);
+                }
                 $userId = (int) $existing['id'];
                 $upd = $pdo->prepare(
                     'UPDATE dtv_users SET google_sub = :sub, email = :email, name = :name, avatar_url = :avatar, last_login_at = NOW() WHERE id = :id'
@@ -363,7 +540,7 @@ switch ($action) {
         $deviceUuid = trim((string) ($input['deviceUuid'] ?? ''));
         $deviceName = trim((string) ($input['deviceName'] ?? 'Equipo DTV Care'));
         $osName = trim((string) ($input['osName'] ?? ''));
-        $appVersion = trim((string) ($input['appVersion'] ?? '2.0.0'));
+        $appVersion = trim((string) ($input['appVersion'] ?? '2.1.0'));
         $preferences = is_array($input['preferences'] ?? null) ? $input['preferences'] : [];
 
         if (strlen($rawCode) !== 6 || !preg_match('/^[0-9a-f\-]{36}$/i', $deviceUuid)) {
@@ -425,7 +602,7 @@ switch ($action) {
         }
         $tokenHash = hash('sha256', $token);
         $deviceName = trim((string) ($input['deviceName'] ?? ''));
-        $appVersion = trim((string) ($input['appVersion'] ?? '2.0.0'));
+        $appVersion = trim((string) ($input['appVersion'] ?? '2.1.0'));
         $preferences = is_array($input['preferences'] ?? null) ? $input['preferences'] : [];
         $prefsJson = json_encode($preferences, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
 

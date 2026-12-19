@@ -12,6 +12,8 @@ export interface BrandingConfig {
   readonly specialty: string;
   readonly address: string;
   readonly website: string;
+  readonly phoneDisplay: string;
+  readonly phoneHref: string;
   readonly whatsapp: string;
   readonly repository: string;
   readonly license: string;
@@ -30,13 +32,15 @@ const envGoogleClientId =
 export const BRANDING: BrandingConfig = Object.freeze({
   appName: "DTV Care",
   subtitle: "Antivirus y Mantenimiento Inteligente",
-  version: "2.0.0",
+  version: "2.1.0",
   identifier: "com.dtvurquiza.dtvcare",
   company: "DTV Urquiza S.L.",
   author: "José Guerrero — DTV Urquiza S.L.",
   specialty: "Servicio Técnico de Informática y Electrónica",
   address: "Calle Urquiza, 3, Local 1, 41003, Sevilla",
   website: "https://dtvurquiza.com",
+  phoneDisplay: "657 914 376",
+  phoneHref: "tel:+34657914376",
   whatsapp: "https://wa.me/34657914376",
   repository: "https://github.com/DTV-Urquiza/dtv-care",
   license: "GNU GPLv3",

@@ -10,10 +10,11 @@ use tokio::sync::Notify;
 
 use serde::Serialize;
 use sysinfo::{DiskRefreshKind, Disks};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::realtime_shield::RealtimeShieldState;
+use crate::scanner::{self, ScanMode, ScannerState};
 use crate::storage;
 
 const EVENT_USB_DETECTED: &str = "usb-detected";
@@ -170,11 +171,34 @@ pub fn start_usb_monitor(
                             .builder()
                             .title("DTV Care — Unidad USB detectada")
                             .body(format!(
-                                "Se ha conectado '{label}' ({mount_str}). El Escudo en Tiempo Real ya vigila esta unidad."
+                                "Se ha conectado '{label}' ({mount_str}). El Escudo en Tiempo Real la protege y lanza un escaneo rápido automático."
                             ))
                             .show();
                     }
                     let _ = app.emit(EVENT_USB_DETECTED, payload);
+
+                    // Auto-escaneo rápido silencioso de la unidad USB recién conectada
+                    let settings = storage::load_settings(&app).unwrap_or_default();
+                    if settings.eula_accepted && enabled.load(Ordering::SeqCst) {
+                        let app_scan = app.clone();
+                        let mount_for_scan = mount_str.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(scan_state) = app_scan.try_state::<ScannerState>() {
+                                if !scan_state.running.load(Ordering::SeqCst) {
+                                    let _ = scanner::start_scan_with_hooks(
+                                        &app_scan,
+                                        &scan_state,
+                                        ScanMode::Custom,
+                                        vec![mount_for_scan],
+                                        true,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
+                        });
+                    }
                 }
                 known_mounts = current_mounts;
             }

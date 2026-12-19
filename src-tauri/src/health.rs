@@ -14,8 +14,11 @@ use tauri::AppHandle;
 
 use crate::auth::AccountStatus;
 use crate::branding;
+use crate::driver_updater::{DriverRisk, DriverUpdatesReport};
+use crate::hardware_check::HardwareCheckReport;
 use crate::network_diag::NetworkDiagReport;
 use crate::realtime_shield::RealtimeShieldStatus;
+use crate::security;
 use crate::startup_manager::StartupListReport;
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
 use crate::updater::{self, DependenciesReport};
@@ -1907,8 +1910,17 @@ async fn gather_unprivileged(
 
     let mut raws = Vec::new();
     for (dev_name, dev_type) in devices {
+        if !security::is_valid_block_device(&dev_name) {
+            logs.push(format!("[smartctl] Dispositivo omitido por validación de seguridad: {dev_name}"));
+            continue;
+        }
+        let safe_type = if !dev_type.is_empty() && security::is_valid_smart_dev_type(&dev_type) {
+            dev_type.clone()
+        } else {
+            String::new()
+        };
         let (mut json, mut stderr, mut code) =
-            run_smartctl_json(smartctl_path, &["-a", "-j", &dev_name]).await?;
+            run_smartctl_json(smartctl_path, &["-a", "-j", "--", &dev_name]).await?;
         logs.push(format!("[smartctl] -a -j {dev_name} -> exit={code:?}"));
 
         let open_failed = code.is_some_and(|c| (c & 2) != 0)
@@ -1917,23 +1929,23 @@ async fn gather_unprivileged(
                 .and_then(|j| j.get("nvme_smart_health_information_log").or_else(|| j.get("ata_smart_attributes")))
                 .is_none();
         if open_failed
-            && !dev_type.is_empty()
-            && dev_type != "auto"
+            && !safe_type.is_empty()
+            && safe_type != "auto"
             && !smartctl_has_permission_error(json.as_ref(), &stderr)
         {
             if let Ok((rj, rs, rc)) =
-                run_smartctl_json(smartctl_path, &["-a", "-j", "-d", &dev_type, &dev_name]).await
+                run_smartctl_json(smartctl_path, &["-a", "-j", "-d", &safe_type, "--", &dev_name]).await
             {
                 json = rj;
                 stderr = rs;
                 code = rc;
-                logs.push(format!("[smartctl] -a -j -d {dev_type} {dev_name} -> exit={code:?}"));
+                logs.push(format!("[smartctl] -a -j -d {safe_type} {dev_name} -> exit={code:?}"));
             }
         }
         if smartctl_has_permission_error(json.as_ref(), &stderr) {
             permission_denied = true;
         }
-        raws.push(RawSmartDev { name: dev_name, dev_type, json, stderr, code });
+        raws.push(RawSmartDev { name: dev_name, dev_type: safe_type, json, stderr, code });
     }
     Ok((raws, permission_denied))
 }
@@ -2007,9 +2019,23 @@ async fn gather_elevated(
 echo "@@SCAN"
 "$SM" --scan -j </dev/null
 "$SM" --scan </dev/null | while read -r dev opt typ rest; do
-  [ -n "$dev" ] || continue
+  case "$dev" in
+    /dev/sd[a-z]*|/dev/nvme[0-9]*|/dev/hd[a-z]*|/dev/vd[a-z]*|/dev/mmcblk[0-9]*) ;;
+    *) continue ;;
+  esac
   echo "@@DEV $dev"
-  if [ "$opt" = "-d" ] && [ -n "$typ" ]; then "$SM" -a -j -d "$typ" "$dev" </dev/null; else "$SM" -a -j "$dev" </dev/null; fi
+  if [ "$opt" = "-d" ]; then
+    case "$typ" in
+      auto|ata|sat|sat,auto|sat,12|sat,16|scsi|nvme|usbcypress|usbjmicron|usbprolific|usbsunplus|sntjmicron|sntrealtek|sntasmedia|marvell)
+        "$SM" -a -j -d "$typ" -- "$dev" </dev/null
+        ;;
+      *)
+        "$SM" -a -j -- "$dev" </dev/null
+        ;;
+    esac
+  else
+    "$SM" -a -j -- "$dev" </dev/null
+  fi
   echo "@@END $?"
 done"#;
     logs.push("[pkexec] sh -c <script smartctl --scan/-a -j> (una sola autenticación)".to_string());
@@ -2036,6 +2062,7 @@ done"#;
 }
 
 /// Lectura elevada puntual en Windows: `smartctl` oculto y elevado (UAC), salida a un archivo temporal privado.
+/// Cero interpolación de rutas en el script PowerShell: lee la configuración desde un `.json` hermano.
 #[cfg(target_os = "windows")]
 async fn gather_elevated(
     app: &AppHandle,
@@ -2043,40 +2070,56 @@ async fn gather_elevated(
     logs: &mut Vec<String>,
 ) -> Result<Vec<RawSmartDev>, String> {
     let dir = storage::app_data_dir(app)?;
-    let stamp = std::process::id();
-    let out_file = dir.join(format!("smart-{stamp}.tmp"));
-    let ps_file = dir.join(format!("smart-{stamp}.ps1"));
-    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$sm='{sm}'; $o='{out}'\r\n\
-         $enc = New-Object System.Text.UTF8Encoding($false)\r\n\
-         $sb = New-Object System.Text.StringBuilder\r\n\
-         [void]$sb.AppendLine('@@SCAN')\r\n\
-         [void]$sb.AppendLine((& $sm --scan -j | Out-String))\r\n\
-         foreach ($line in (& $sm --scan)) {{\r\n\
-           $dev = ($line -split '\\s+')[0]; if (-not $dev) {{ continue }}\r\n\
-           [void]$sb.AppendLine('@@DEV ' + $dev)\r\n\
-           [void]$sb.AppendLine((& $sm -a -j $dev | Out-String))\r\n\
-           [void]$sb.AppendLine('@@END ' + $LASTEXITCODE)\r\n\
-         }}\r\n\
-         [System.IO.File]::WriteAllText($o, $sb.ToString(), $enc)\r\n",
-        sm = q(smartctl_path),
-        out = q(&out_file)
-    );
-    std::fs::write(&ps_file, script).map_err(|e| format!("No se pudo preparar la lectura elevada: {e}"))?;
-    let launcher = format!(
-        "Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','\"{}\"'",
-        ps_file.to_string_lossy().replace('\'', "''")
-    );
-    logs.push("[UAC] powershell elevado oculto ejecutando solo smartctl.".to_string());
+    let stamp = storage::new_uid("smart");
+    let out_file = dir.join(format!("{stamp}.tmp"));
+    let ps_file = dir.join(format!("{stamp}.ps1"));
+    let cfg_file = dir.join(format!("{stamp}.ps1.json"));
+
+    let cfg = serde_json::json!({
+        "smartctl": smartctl_path.to_string_lossy(),
+        "out": out_file.to_string_lossy(),
+    });
+    std::fs::write(&cfg_file, cfg.to_string())
+        .map_err(|e| format!("No se pudo preparar configuración S.M.A.R.T.: {e}"))?;
+
+    const PS_SCRIPT: &str = r#"$cfg = Get-Content -LiteralPath ($PSCommandPath + '.json') -Raw | ConvertFrom-Json
+$sm = [string]$cfg.smartctl
+$o = [string]$cfg.out
+$enc = New-Object System.Text.UTF8Encoding($false)
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.AppendLine('@@SCAN')
+[void]$sb.AppendLine((& $sm --scan -j | Out-String))
+foreach ($line in (& $sm --scan)) {
+  $dev = ($line -split '\s+')[0]
+  if (-not $dev) { continue }
+  if ($dev -notmatch '^(/dev/(sd[a-z]+|nvme[0-9]+(n[0-9]+)?|pd[0-9]+)|\\\\\.\\PhysicalDrive[0-9]+)$') { continue }
+  [void]$sb.AppendLine('@@DEV ' + $dev)
+  [void]$sb.AppendLine((& $sm -a -j -- $dev | Out-String))
+  [void]$sb.AppendLine('@@END ' + $LASTEXITCODE)
+}
+[System.IO.File]::WriteAllText($o, $sb.ToString(), $enc)
+"#;
+    std::fs::write(&ps_file, PS_SCRIPT)
+        .map_err(|e| format!("No se pudo preparar la lectura elevada: {e}"))?;
+
+    logs.push("[UAC] powershell elevado oculto ejecutando solo smartctl (sin interpolación).".to_string());
     let mut cmd = updater::new_tokio_command(Path::new("powershell.exe"));
-    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &launcher])
+    cmd.env("DTV_PS_FILE", &ps_file)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "$p = $env:DTV_PS_FILE; Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$p)",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let res = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
     let _ = std::fs::remove_file(&ps_file);
+    let _ = std::fs::remove_file(&cfg_file);
     let result = match res {
         Err(_) => Err("Tiempo agotado esperando la autorización UAC.".to_string()),
         Ok(Err(e)) => Err(format!("No se pudo solicitar UAC: {e}")),
@@ -2104,6 +2147,8 @@ pub fn build_technician_report_text(
     network: Option<&NetworkDiagReport>,
     startup: Option<&StartupListReport>,
     account: Option<&AccountStatus>,
+    hardware: Option<&HardwareCheckReport>,
+    drivers: Option<&DriverUpdatesReport>,
 ) -> String {
     let brand = branding::get_branding();
     let now = storage::format_timestamp_es();
@@ -2129,6 +2174,7 @@ pub fn build_technician_report_text(
         format!("Empresa SAT    : {}", brand.company),
         format!("Especialidad   : {}", brand.specialty),
         format!("Dirección      : {}", brand.address),
+        format!("Teléfono SAT   : {}", brand.phone_display),
         format!("Web / WhatsApp : {} | {}", brand.website, brand.whatsapp),
         format!("Fecha informe  : {now}"),
         String::new(),
@@ -2379,7 +2425,54 @@ pub fn build_technician_report_text(
 
     lines.extend([
         String::new(),
-        "9. ÚLTIMOS EVENTOS REGISTRADOS".to_string(),
+        "9. CHEQUEO COMPLETO DE HARDWARE".to_string(),
+        sub.clone(),
+    ]);
+    if let Some(hw) = hardware {
+        lines.push(format!(
+            "  Estado general : {} ({})",
+            hw.overall_level.to_uppercase(),
+            hw.checked_at
+        ));
+        if hw.has_issues {
+            lines.push(format!("  Alertas        : {}", hw.issues_list.join(" · ")));
+        }
+        for comp in &hw.components {
+            lines.push(format!(
+                "  - [{}] {}: {} — {}",
+                comp.level.to_uppercase(),
+                comp.name,
+                comp.status_label,
+                comp.summary
+            ));
+        }
+    } else {
+        lines.push("  (Chequeo de hardware aún no ejecutado en esta sesión)".to_string());
+    }
+
+    lines.extend([
+        String::new(),
+        "10. DRIVERS OFICIALES Y BARRERA ANTI-BSOD".to_string(),
+        sub.clone(),
+    ]);
+    if let Some(drv) = drivers {
+        lines.push(format!("  Fuente oficial : {}", drv.official_source_label));
+        lines.push(format!("  Resumen        : {}", drv.summary));
+        for d in drv.safe_drivers.iter().chain(drv.critical_drivers.iter()) {
+            let tag = if d.risk == DriverRisk::Critical {
+                "CRÍTICO/BLOQUEADO"
+            } else {
+                "SEGURO"
+            };
+            lines.push(format!("  - [{tag}] {} ({})", d.name, d.category));
+        }
+    } else {
+        lines.push("  (Revisión de drivers aún no ejecutada en esta sesión)".to_string());
+    }
+
+    lines.extend([
+        String::new(),
+        "11. ÚLTIMOS EVENTOS REGISTRADOS".to_string(),
         sub,
     ]);
     if history.is_empty() {
@@ -2656,6 +2749,8 @@ mod tests {
             action_mode: "quarantine".to_string(),
             watched_folders: vec!["/home/pepe/Descargas".to_string()],
             usb_watched_folders: vec![],
+            protected_units_count: 1,
+            degraded_folders: vec![],
             exclusions_count: 1,
             files_protected_today: 18,
             threats_blocked_today: 0,
@@ -2696,13 +2791,18 @@ mod tests {
             None,
             None,
             Some(&acc),
+            None,
+            None,
         );
+        assert!(txt.contains("657 914 376"));
         assert!(txt.contains("PUNTUACIÓN DE PROTECCIÓN, ESCUDO EN TIEMPO REAL Y ANTIVIRUS"));
         assert!(txt.contains("100/100"));
         assert!(txt.contains("DIAGNÓSTICO DE RED"));
         assert!(txt.contains("PROGRAMAS AL INICIO DEL EQUIPO"));
         assert!(txt.contains("CUENTA VINCULADA DTV URQUIZA"));
         assert!(txt.contains("Vinculada con dtvurquiza.com"));
+        assert!(txt.contains("CHEQUEO COMPLETO DE HARDWARE"));
+        assert!(txt.contains("DRIVERS OFICIALES Y BARRERA ANTI-BSOD"));
         assert!(!txt.contains("Bearer"));
         assert!(!txt.contains("refresh_token"));
     }

@@ -1,18 +1,56 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Suavizado base de tarjetas, enfoque accesible y scrollbars adaptadas al tema activo */
+/* Base visual premium (estilo Malwarebytes v5 / Bitdefender / Windows Security) */
 @layer base {
+  html,
   body {
+    background-color: #f8fafc;
+    color: #0f172a;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html.dark,
+  html.dark body {
+    background-color: #020617;
+    color: #f1f5f9;
   }
 
   button:focus-visible,
   a:focus-visible,
-  input:focus-visible {
-    outline: 2px solid rgb(16 185 129 / 0.7);
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid rgb(37 99 235 / 0.55);
     outline-offset: 2px;
   }
+}
+
+/* Tarjeta estándar reutilizable para superficies elevadas limpias */
+.dtv-card {
+  border-radius: 1rem;
+  border: 1px solid #e2e8f0;
+  background-color: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: box-shadow 180ms ease, border-color 180ms ease, transform 180ms ease;
+}
+
+.dtv-card-interactive:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 8px 24px -10px rgba(15, 23, 42, 0.12);
+  transform: translateY(-1px);
+}
+
+.dark .dtv-card {
+  border-color: rgba(30, 41, 59, 0.9);
+  background-color: rgba(15, 23, 42, 0.88);
+  box-shadow: 0 1px 2px rgba(2, 6, 23, 0.45);
+}
+
+.dark .dtv-card-interactive:hover {
+  border-color: rgba(51, 65, 85, 1);
+  box-shadow: 0 10px 26px -12px rgba(2, 6, 23, 0.7);
 }
 
 ::-webkit-scrollbar {
@@ -25,18 +63,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: rgba(100, 116, 139, 0.32);
   border-radius: 9999px;
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.24);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: rgba(100, 116, 139, 0.52);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: rgba(148, 163, 184, 0.42);
 }

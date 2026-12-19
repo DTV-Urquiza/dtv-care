@@ -1,21 +1,26 @@
 //! Actualización de firmas ClamAV (`freshclam`), detección de dependencias y utilidades de comandos nativos.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 
 use crate::branding;
+use crate::optimizer;
+use crate::security;
 use crate::storage::{self, HistoryEntry};
 
 /// Bandera de creación en Windows (`CREATE_NO_WINDOW`) para evitar ventanas de consola emergentes.
@@ -27,8 +32,18 @@ const FRESHCLAM_CONF_NAME: &str = "freshclam.conf";
 #[cfg(target_os = "linux")]
 const SYSTEM_CLAMAV_DB_DIR: &str = "/var/lib/clamav";
 const EVENT_FRESHCLAM_PROGRESS: &str = "freshclam-progress";
+const EVENT_APP_UPDATE_STATUS: &str = "app-update-status";
+const EVENT_AUTOPILOT_STATUS: &str = "autopilot-status-changed";
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/DTV-Urquiza/dtv-care/releases/latest";
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const UPDATES_DIR_NAME: &str = "updates";
+const HASH_IO_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Estado gestionado para evitar actualizaciones simultáneas de `freshclam`.
 #[derive(Default)]
@@ -993,7 +1008,7 @@ pub async fn install_missing_dependencies(
 
     if resolve_binary(app, "apt-get").is_some() {
         pm_name = "apt-get";
-        let mut pkgs = Vec::new();
+        let mut pkgs: Vec<&str> = Vec::new();
         if missing_clamav {
             pkgs.push("clamav");
             pkgs.push("clamav-freshclam");
@@ -1001,14 +1016,19 @@ pub async fn install_missing_dependencies(
         if missing_smartctl {
             pkgs.push("smartmontools");
         }
-        let shell_cmd = format!(
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
-            pkgs.join(" ")
-        );
-        cmd.arg("sh").arg("-c").arg(shell_cmd);
+        const ALLOWED_DEPS: &[&str] = &["clamav", "clamav-freshclam", "smartmontools"];
+        if pkgs.iter().any(|p| !ALLOWED_DEPS.contains(p)) {
+            return Err("Lista de paquetes de sistema no autorizada.".to_string());
+        }
+        // Script constante con argumentos posicionales separados: cero interpolación.
+        cmd.arg("/bin/sh")
+            .arg("-c")
+            .arg("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -- \"$@\"")
+            .arg("sh")
+            .args(&pkgs);
     } else if resolve_binary(app, "dnf").is_some() {
         pm_name = "dnf";
-        cmd.arg("dnf").arg("install").arg("-y");
+        cmd.arg("dnf").arg("install").arg("-y").arg("--");
         if missing_clamav {
             cmd.arg("clamav").arg("clamav-freshclam");
         }
@@ -1017,7 +1037,7 @@ pub async fn install_missing_dependencies(
         }
     } else if resolve_binary(app, "pacman").is_some() {
         pm_name = "pacman";
-        cmd.arg("pacman").arg("-Sy").arg("--noconfirm").arg("--needed");
+        cmd.arg("pacman").arg("-Sy").arg("--noconfirm").arg("--needed").arg("--");
         if missing_clamav {
             cmd.arg("clamav");
         }
@@ -1114,7 +1134,39 @@ pub async fn install_missing_dependencies(
     )
 }
 
-/// Resultado de consultar la última versión publicada en GitHub Releases.
+/// Estado gestionado del autoactualizador seguro verificado por SHA-256.
+#[derive(Default)]
+pub struct AppUpdateState {
+    pub downloading: Arc<AtomicBool>,
+    pub latest_info: Arc<Mutex<Option<AppReleaseInfo>>>,
+    pub verified_installer_path: Arc<Mutex<Option<PathBuf>>>,
+    pub verified_sha256: Arc<Mutex<Option<String>>>,
+    pub pending_install_on_exit: Arc<AtomicBool>,
+}
+
+impl AppUpdateState {
+    /// Devuelve una instantánea del último estado conocido de actualización.
+    pub fn snapshot(&self) -> Option<AppReleaseInfo> {
+        self.latest_info.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn store(&self, info: &AppReleaseInfo) {
+        if let Ok(mut g) = self.latest_info.lock() {
+            *g = Some(info.clone());
+        }
+    }
+}
+
+/// Asset publicado en una Release de GitHub.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GithubAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// Resultado de consultar la última versión publicada en GitHub Releases y estado de verificación SHA-256.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppReleaseInfo {
@@ -1132,8 +1184,24 @@ pub struct AppReleaseInfo {
     pub published_at: Option<String>,
     /// Extracto corto de las notas de lanzamiento.
     pub notes_preview: Option<String>,
-    /// Mensaje legible en español para mostrar en Ajustes.
+    /// Mensaje legible en español para mostrar al usuario.
     pub status_message: String,
+    /// Nombre del instalador seleccionado para esta plataforma.
+    pub installer_name: Option<String>,
+    /// URL HTTPS del instalador oficial en GitHub Releases.
+    pub installer_url: Option<String>,
+    /// URL HTTPS de `SHA256SUMS.txt` de la misma Release.
+    pub checksums_url: Option<String>,
+    /// Tamaño esperado en bytes del instalador.
+    pub installer_size_bytes: Option<u64>,
+    /// Ruta local del instalador ya descargado y verificado por SHA-256.
+    pub downloaded_path: Option<String>,
+    /// Hash SHA-256 verificado byte a byte.
+    pub verified_sha256: Option<String>,
+    /// Estado actual: `"up_to_date"`, `"available"`, `"downloading"`, `"ready"`, `"failed"`, `"installed"`.
+    pub update_status: String,
+    /// Indica si se aplicará silenciosamente al cerrar la aplicación (Windows NSIS).
+    pub pending_install_on_exit: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1143,6 +1211,8 @@ struct GithubLatestRelease {
     name: Option<String>,
     body: Option<String>,
     published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
 fn normalize_semver(raw: &str) -> String {
@@ -1172,6 +1242,145 @@ pub fn is_newer_semver(current: &str, latest: &str) -> bool {
     parse_semver_tuple(latest) > parse_semver_tuple(current)
 }
 
+/// Selecciona el instalador exacto de la plataforma actual entre los assets de GitHub Releases.
+pub fn select_platform_asset<'a>(
+    assets: &'a [GithubAsset],
+    os: &str,
+    linux_kind: &str,
+) -> Option<&'a GithubAsset> {
+    match os {
+        "windows" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".exe") && n.contains("setup")
+            })
+            .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")))
+            .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))),
+        "linux" => match linux_kind {
+            "appimage" => assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage")),
+            "rpm" => assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".rpm"))
+                .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))),
+            _ => assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+                .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))),
+        },
+        _ => None,
+    }
+}
+
+fn detect_linux_install_kind() -> &'static str {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return "appimage";
+    }
+    if Path::new("/etc/fedora-release").exists() || Path::new("/usr/bin/dnf").exists() {
+        return "rpm";
+    }
+    if Path::new("/usr/bin/apt-get").exists() {
+        return "deb";
+    }
+    "appimage"
+}
+
+fn find_checksums_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+}
+
+/// Extrae el hash SHA-256 hexadecimal (64 chars) correspondiente a `filename` en `SHA256SUMS.txt`.
+pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
+    let target = filename.trim();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let cleaned_name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        let base_name = Path::new(cleaned_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(cleaned_name);
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && (cleaned_name == target || base_name == target)
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Calcula y verifica byte a byte el SHA-256 de un archivo descargado.
+/// Si no coincide o está corrupto, **borra el archivo inmediatamente** y devuelve un error de seguridad.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = fs::remove_file(path);
+        return Err("El hash SHA-256 de referencia en SHA256SUMS.txt es inválido. Descarga eliminada por seguridad.".to_string());
+    }
+
+    let computed = (|| -> Result<String, String> {
+        let _meta = security::assert_regular_non_symlink(path)?;
+        let mut file = fs::File::open(path).map_err(|e| {
+            format!(
+                "No se pudo abrir el instalador '{}' para verificar integridad: {e}",
+                path.display()
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; HASH_IO_BUFFER_SIZE];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("Error leyendo instalador durante verificación SHA-256: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(bytes_to_hex(&hasher.finalize()))
+    })();
+
+    let actual = match computed {
+        Ok(hash) => hash,
+        Err(err) => {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+    };
+
+    if !security::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        let _ = fs::remove_file(path);
+        return Err(
+            "ALERTA DE SEGURIDAD: La verificación SHA-256 del instalador descargado NO coincide con SHA256SUMS.txt. El archivo ha sido eliminado automáticamente y la actualización fue cancelada."
+                .to_string(),
+        );
+    }
+
+    Ok(actual)
+}
+
 /// Parsea el JSON de la API de GitHub Releases y construye `AppReleaseInfo`.
 pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<AppReleaseInfo, String> {
     let rel: GithubLatestRelease = serde_json::from_str(body)
@@ -1183,7 +1392,7 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<Ap
 
     let release_url = rel
         .html_url
-        .filter(|u| !u.trim().is_empty())
+        .filter(|u| security::validate_https_url(u, &["github.com"]).is_ok())
         .unwrap_or_else(|| format!("{}/releases", branding::REPOSITORY_URL));
 
     let notes_preview = rel.body.and_then(|text| {
@@ -1199,6 +1408,15 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<Ap
             })
         }
     });
+
+    let os = std::env::consts::OS;
+    let linux_kind = if os == "linux" {
+        detect_linux_install_kind()
+    } else {
+        ""
+    };
+    let chosen_asset = select_platform_asset(&rel.assets, os, linux_kind);
+    let checksums_asset = find_checksums_asset(&rel.assets);
 
     let status_message = if update_available {
         format!(
@@ -1221,116 +1439,78 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<Ap
         published_at: rel.published_at,
         notes_preview,
         status_message,
+        installer_name: chosen_asset.map(|a| a.name.clone()),
+        installer_url: chosen_asset
+            .filter(|a| security::validate_https_url(&a.browser_download_url, ALLOWED_GITHUB_HOSTS).is_ok())
+            .map(|a| a.browser_download_url.clone()),
+        checksums_url: checksums_asset
+            .filter(|a| security::validate_https_url(&a.browser_download_url, ALLOWED_GITHUB_HOSTS).is_ok())
+            .map(|a| a.browser_download_url.clone()),
+        installer_size_bytes: chosen_asset.map(|a| a.size),
+        downloaded_path: None,
+        verified_sha256: None,
+        update_status: if update_available {
+            "available".to_string()
+        } else {
+            "up_to_date".to_string()
+        },
+        pending_install_on_exit: false,
     })
 }
 
-async fn fetch_release_via_curl(curl_path: &Path) -> Result<(u16, String), String> {
-    let mut cmd = new_tokio_command(curl_path);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "10",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        &format!("User-Agent: DTV-Care/{}", branding::APP_VERSION),
-        "-w",
-        "\n%{http_code}",
-        GITHUB_RELEASES_API_URL,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-        .await
-        .map_err(|_| "Tiempo de espera agotado al consultar GitHub Releases.".to_string())?
-        .map_err(|e| format!("No se pudo ejecutar curl para buscar actualizaciones: {e}"))?;
-
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err_msg.is_empty() {
-            "No se pudo conectar con GitHub para comprobar versiones.".to_string()
+fn build_github_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Demasiadas redirecciones descargando actualización.");
+        }
+        let target = attempt.url().as_str();
+        if security::validate_https_url(target, ALLOWED_GITHUB_HOSTS).is_ok() {
+            attempt.follow()
         } else {
-            format!("Error de conexión con GitHub: {err_msg}")
-        });
-    }
+            attempt.error("Redirección bloqueada: dominio fuera de la lista blanca oficial de GitHub.")
+        }
+    });
 
-    let raw = String::from_utf8_lossy(&output.stdout).to_string();
-    let (body, code_str) = raw.rsplit_once('\n').ok_or_else(|| {
-        "Respuesta inesperada al consultar GitHub Releases.".to_string()
-    })?;
-    let status_code = code_str.trim().parse::<u16>().unwrap_or(0);
-    Ok((status_code, body.to_string()))
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .user_agent(format!("DTV-Care/{}", branding::APP_VERSION))
+        .build()
+        .map_err(|e| format!("No se pudo inicializar cliente HTTPS seguro: {e}"))
 }
 
-#[cfg(target_os = "windows")]
-async fn fetch_release_via_powershell(app: &AppHandle) -> Result<(u16, String), String> {
-    let ps_path = resolve_binary(app, "powershell")
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-    let script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         try {{ \
-           $r = Invoke-WebRequest -Uri '{}' -Headers @{{'Accept'='application/vnd.github+json'; 'User-Agent'='DTV-Care/{}'}} -TimeoutSec 10 -UseBasicParsing; \
-           Write-Output $r.Content; \
-           Write-Output ('__STATUS__:' + [int]$r.StatusCode) \
-         }} catch {{ \
-           $code = 0; \
-           if ($_.Exception.Response) {{ $code = [int]$_.Exception.Response.StatusCode }}; \
-           Write-Output ('__STATUS__:' + $code) \
-         }}",
-        GITHUB_RELEASES_API_URL,
-        branding::APP_VERSION
-    );
-
-    let mut cmd = new_tokio_command(&ps_path);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        &script,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let output = tokio::time::timeout(Duration::from_secs(14), cmd.output())
-        .await
-        .map_err(|_| "Tiempo de espera agotado al consultar GitHub Releases.".to_string())?
-        .map_err(|e| format!("Error ejecutando consulta PowerShell a GitHub: {e}"))?;
-
-    let raw = String::from_utf8_lossy(&output.stdout).to_string();
-    let (body, status_line) = raw
-        .rsplit_once("__STATUS__:")
-        .ok_or_else(|| "No se pudo conectar con GitHub Releases.".to_string())?;
-    let code = status_line.trim().parse::<u16>().unwrap_or(0);
-    if code == 0 {
-        return Err("Sin conexión con GitHub Releases en este momento.".to_string());
-    }
-    Ok((code, body.trim().to_string()))
+/// Devuelve `app_data_dir/updates` con permisos privados `0o700` en Linux.
+pub fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = storage::app_data_dir(app)?.join(UPDATES_DIR_NAME);
+    security::enforce_private_dir(&dir)?;
+    Ok(dir)
 }
 
-/// Consulta la API de GitHub Releases de `DTV-Urquiza/dtv-care` para avisar si existe una versión nueva.
+fn emit_app_update(app: &AppHandle, info: &AppReleaseInfo) {
+    let _ = app.emit(EVENT_APP_UPDATE_STATUS, info.clone());
+}
+
+/// Consulta la API HTTPS oficial de GitHub Releases de `DTV-Urquiza/dtv-care`.
 pub async fn check_app_release(app: &AppHandle) -> Result<AppReleaseInfo, String> {
-    let (status_code, body) = if let Some(curl_path) = resolve_binary(app, "curl") {
-        fetch_release_via_curl(&curl_path).await?
-    } else {
-        #[cfg(target_os = "windows")]
-        {
-            fetch_release_via_powershell(app).await?
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            return Err("No se encontró 'curl' para comprobar nuevas versiones en GitHub.".to_string());
-        }
-    };
+    security::validate_https_url(GITHUB_RELEASES_API_URL, ALLOWED_GITHUB_HOSTS)?;
+    let client = build_github_http_client(15)?;
+    let resp = client
+        .get(GITHUB_RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo conectar con GitHub Releases: {e}"))?;
 
-    match status_code {
-        200 => parse_github_release_json(&body, branding::APP_VERSION),
-        404 => Ok(AppReleaseInfo {
+    let status_code = resp.status().as_u16();
+    let parsed = match status_code {
+        200 => {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Error leyendo respuesta de GitHub Releases: {e}"))?;
+            parse_github_release_json(&body, branding::APP_VERSION)?
+        }
+        404 => AppReleaseInfo {
             current_version: normalize_semver(branding::APP_VERSION),
             latest_version: normalize_semver(branding::APP_VERSION),
             update_available: false,
@@ -1343,15 +1523,523 @@ pub async fn check_app_release(app: &AppHandle) -> Result<AppReleaseInfo, String
                 branding::APP_NAME,
                 branding::APP_VERSION
             ),
-        }),
-        403 | 429 => Err(
-            "GitHub alcanzó temporalmente el límite de consultas públicas. Inténtalo de nuevo más tarde."
-                .to_string(),
-        ),
-        other => Err(format!(
-            "GitHub Releases respondió con código HTTP {other}."
-        )),
+            installer_name: None,
+            installer_url: None,
+            checksums_url: None,
+            installer_size_bytes: None,
+            downloaded_path: None,
+            verified_sha256: None,
+            update_status: "up_to_date".to_string(),
+            pending_install_on_exit: false,
+        },
+        403 | 429 => {
+            return Err(
+                "GitHub alcanzó temporalmente el límite de consultas públicas. Inténtalo de nuevo más tarde."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!("GitHub Releases respondió con código HTTP {other}."));
+        }
+    };
+
+    if let Some(state) = app.try_state::<AppUpdateState>() {
+        let mut merged = parsed.clone();
+        if let Some(prev) = state.snapshot() {
+            if prev.latest_version == merged.latest_version && prev.update_status == "ready" {
+                merged.downloaded_path = prev.downloaded_path;
+                merged.verified_sha256 = prev.verified_sha256;
+                merged.update_status = prev.update_status;
+                merged.pending_install_on_exit = prev.pending_install_on_exit;
+                merged.status_message = prev.status_message;
+            }
+        }
+        state.store(&merged);
+        emit_app_update(app, &merged);
+        return Ok(merged);
     }
+
+    Ok(parsed)
+}
+
+async fn download_https_file_to(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
+    security::validate_https_url(url, ALLOWED_GITHUB_HOSTS)?;
+    if security::has_path_traversal(dest) {
+        return Err("Ruta de descarga inválida.".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err("Destino de descarga bloqueado por ser un enlace simbólico.".to_string());
+        }
+        let _ = fs::remove_file(dest);
+    }
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Error descargando desde GitHub: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Descarga rechazada por GitHub (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(dest)
+        .map_err(|e| format!("No se pudo crear archivo de actualización '{}': {e}", dest.display()))?;
+
+    let mut total: u64 = 0;
+    let dl_res = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Error recibiendo datos de actualización: {e}"))?
+        {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                return Err("El archivo descargado supera el tamaño máximo permitido (300 MB).".to_string());
+            }
+            file.write_all(&chunk)
+                .map_err(|e| format!("Error guardando instalador descargado: {e}"))?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("Error sincronizando instalador en disco: {e}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+
+    if let Err(err) = dl_res {
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
+    let _ = security::enforce_private_file(dest);
+    Ok(())
+}
+
+/// Descarga el instalador correspondiente junto a `SHA256SUMS.txt` y verifica el hash SHA-256 byte a byte.
+pub async fn download_and_verify_app_update(
+    app: &AppHandle,
+    state: &AppUpdateState,
+) -> Result<AppReleaseInfo, String> {
+    if state
+        .downloading
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Ya hay una descarga de actualización en curso.".to_string());
+    }
+    let _guard = RunningGuard(Arc::clone(&state.downloading));
+
+    let mut info = match state.snapshot() {
+        Some(existing) if existing.update_available => existing,
+        _ => check_app_release(app).await?,
+    };
+
+    if !info.update_available {
+        return Ok(info);
+    }
+
+    let installer_name = info.installer_name.clone().ok_or_else(|| {
+        "Esta release no incluye un instalador automático compatible con tu sistema operativo."
+            .to_string()
+    })?;
+    if !security::is_valid_safe_filename(&installer_name) {
+        return Err("Nombre de instalador remoto inválido o inseguro.".to_string());
+    }
+    let installer_url = info
+        .installer_url
+        .clone()
+        .ok_or_else(|| "La URL del instalador no pasó la validación HTTPS de GitHub.".to_string())?;
+    let checksums_url = info.checksums_url.clone().ok_or_else(|| {
+        "La release no incluye SHA256SUMS.txt. Por seguridad se requiere verificación SHA-256 antes de instalar."
+            .to_string()
+    })?;
+
+    info.update_status = "downloading".to_string();
+    info.status_message = format!(
+        "Descargando {installer_name} y verificando integridad SHA-256..."
+    );
+    state.store(&info);
+    emit_app_update(app, &info);
+
+    let dir = updates_dir(app)?;
+    let sums_path = dir.join("SHA256SUMS.txt");
+    let installer_path = dir.join(&installer_name);
+    let client = build_github_http_client(180)?;
+
+    if let Err(err) = download_https_file_to(&client, &checksums_url, &sums_path, 1024 * 1024).await {
+        info.update_status = "failed".to_string();
+        info.status_message = err.clone();
+        state.store(&info);
+        emit_app_update(app, &info);
+        return Err(err);
+    }
+
+    let sums_content = fs::read_to_string(&sums_path)
+        .map_err(|e| format!("No se pudo leer SHA256SUMS.txt: {e}"))?;
+    let Some(expected_hash) = parse_sha256sums(&sums_content, &installer_name) else {
+        let _ = fs::remove_file(&sums_path);
+        let msg = format!(
+            "SHA256SUMS.txt no contiene el hash de '{installer_name}'. Actualización abortada por seguridad."
+        );
+        info.update_status = "failed".to_string();
+        info.status_message = msg.clone();
+        state.store(&info);
+        emit_app_update(app, &info);
+        return Err(msg);
+    };
+
+    if let Err(err) =
+        download_https_file_to(&client, &installer_url, &installer_path, 300 * 1024 * 1024).await
+    {
+        info.update_status = "failed".to_string();
+        info.status_message = err.clone();
+        state.store(&info);
+        emit_app_update(app, &info);
+        return Err(err);
+    }
+
+    let verified_hex = match verify_file_sha256(&installer_path, &expected_hash) {
+        Ok(hex) => hex,
+        Err(sec_err) => {
+            let _ = storage::append_history(
+                app,
+                HistoryEntry {
+                    id: storage::new_uid("h-upd-sec"),
+                    date: storage::format_timestamp_es(),
+                    entry_type: "update".to_string(),
+                    title: "Actualización bloqueada por seguridad (SHA-256)".to_string(),
+                    summary: sec_err.clone(),
+                    result: "rose".to_string(),
+                    duration_label: "< 1 s".to_string(),
+                },
+            );
+            info.update_status = "failed".to_string();
+            info.status_message = sec_err.clone();
+            state.store(&info);
+            emit_app_update(app, &info);
+            return Err(sec_err);
+        }
+    };
+
+    if let Ok(mut p) = state.verified_installer_path.lock() {
+        *p = Some(installer_path.clone());
+    }
+    if let Ok(mut h) = state.verified_sha256.lock() {
+        *h = Some(verified_hex.clone());
+    }
+
+    #[cfg(target_os = "windows")]
+    let auto_exit_install = {
+        let s = storage::load_settings(app).unwrap_or_default();
+        let enabled = (s.autopilot_enabled || s.auto_update_app)
+            && installer_name.to_ascii_lowercase().ends_with(".exe");
+        state.pending_install_on_exit.store(enabled, Ordering::SeqCst);
+        enabled
+    };
+    #[cfg(not(target_os = "windows"))]
+    let auto_exit_install = false;
+
+    info.downloaded_path = Some(installer_path.to_string_lossy().to_string());
+    info.verified_sha256 = Some(verified_hex);
+    info.update_status = "ready".to_string();
+    info.pending_install_on_exit = auto_exit_install;
+    info.status_message = if auto_exit_install {
+        format!(
+            "DTV Care v{} descargada y verificada por SHA-256. Se instalará al cerrar o al pulsar «Actualizar ahora».",
+            info.latest_version
+        )
+    } else {
+        format!(
+            "DTV Care v{} descargada y verificada por SHA-256. Lista para instalar en 1 clic.",
+            info.latest_version
+        )
+    };
+
+    state.store(&info);
+    emit_app_update(app, &info);
+    Ok(info)
+}
+
+/// Aplica una actualización previamente descargada y **re-verificada** por SHA-256 antes de ejecutar.
+pub async fn apply_verified_update(
+    app: &AppHandle,
+    state: &AppUpdateState,
+    relaunch: bool,
+) -> Result<String, String> {
+    let path = state
+        .verified_installer_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Primero descarga y verifica la actualización.".to_string())?;
+    let expected_hash = state
+        .verified_sha256
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Falta el hash SHA-256 verificado del instalador.".to_string())?;
+
+    // Re-verificación estricta justo antes de ejecutar (mitiga TOCTOU).
+    verify_file_sha256(&path, &expected_hash)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    #[cfg(target_os = "windows")]
+    {
+        if file_name.ends_with(".exe") {
+            state.pending_install_on_exit.store(false, Ordering::SeqCst);
+            let current_exe = std::env::current_exe().ok();
+            if relaunch {
+                let mut cmd = new_std_command(Path::new("powershell.exe"));
+                cmd.env("DTV_UPDATER_EXE", &path);
+                if let Some(cur) = current_exe {
+                    cmd.env("DTV_APP_EXE", cur);
+                }
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Start-Sleep -Seconds 1; $p = Start-Process -FilePath $env:DTV_UPDATER_EXE -ArgumentList '/S' -Wait -PassThru; if ($p.ExitCode -eq 0 -and $env:DTV_APP_EXE -and (Test-Path $env:DTV_APP_EXE)) { Start-Process -FilePath $env:DTV_APP_EXE }",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                cmd.spawn()
+                    .map_err(|e| format!("No se pudo lanzar el instalador NSIS: {e}"))?;
+                app.exit(0);
+                return Ok("Instalando actualización verificada y relanzando DTV Care...".to_string());
+            } else {
+                let mut cmd = new_std_command(&path);
+                cmd.arg("/S")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd.spawn()
+                    .map_err(|e| format!("No se pudo lanzar el instalador NSIS: {e}"))?;
+                return Ok("Instalación silenciosa iniciada.".to_string());
+            }
+        } else if file_name.ends_with(".msi") {
+            let mut cmd = new_std_command(Path::new("msiexec.exe"));
+            cmd.args(["/i"])
+                .arg(&path)
+                .args(["/qn", "/norestart"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.spawn()
+                .map_err(|e| format!("No se pudo lanzar msiexec: {e}"))?;
+            if relaunch {
+                app.exit(0);
+            }
+            return Ok("Instalación silenciosa MSI iniciada.".to_string());
+        }
+        return Err("Formato de instalador no compatible en Windows.".to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = relaunch;
+        if file_name.ends_with(".appimage") {
+            let target_str = std::env::var("APPIMAGE").map_err(|_| {
+                "No se detectó la ruta de ejecución del AppImage actual.".to_string()
+            })?;
+            let target_path = PathBuf::from(&target_str);
+            if security::has_path_traversal(&target_path) {
+                return Err("Ruta de AppImage actual inválida.".to_string());
+            }
+            let backup_path = target_path.with_extension("AppImage.bak");
+            let staged_path = target_path.with_extension("AppImage.new");
+            fs::copy(&target_path, &backup_path)
+                .map_err(|e| format!("No se pudo crear copia de respaldo del AppImage: {e}"))?;
+            fs::copy(&path, &staged_path)
+                .map_err(|e| format!("No se pudo preparar la nueva versión AppImage: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755));
+            }
+            if let Err(err) = fs::rename(&staged_path, &target_path) {
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::rename(&backup_path, &target_path);
+                return Err(format!("No se pudo reemplazar el AppImage de forma atómica: {err}"));
+            }
+            let _ = storage::append_history(
+                app,
+                HistoryEntry {
+                    id: storage::new_uid("h-upd-app"),
+                    date: storage::format_timestamp_es(),
+                    entry_type: "update".to_string(),
+                    title: "Actualización de DTV Care aplicada (AppImage)".to_string(),
+                    summary: "Instalador verificado por SHA-256 aplicado con copia de respaldo.".to_string(),
+                    result: "emerald".to_string(),
+                    duration_label: "< 1 s".to_string(),
+                },
+            );
+            return Ok(
+                "Actualización verificada aplicada con copia de respaldo (.bak). Reinicia DTV Care para usar la nueva versión."
+                    .to_string(),
+            );
+        }
+
+        let pkexec = resolve_binary(app, "pkexec").ok_or_else(|| {
+            "No se encontró 'pkexec' para instalar el paquete de forma gráfica.".to_string()
+        })?;
+        let mut cmd = new_tokio_command(&pkexec);
+        if file_name.ends_with(".rpm") {
+            let dnf = resolve_binary(app, "dnf")
+                .or_else(|| resolve_binary(app, "dnf5"))
+                .ok_or_else(|| "No se encontró 'dnf' para instalar el paquete .rpm.".to_string())?;
+            cmd.arg(dnf).args(["install", "-y", "--"]).arg(&path);
+        } else if file_name.ends_with(".deb") {
+            let apt = resolve_binary(app, "apt-get")
+                .ok_or_else(|| "No se encontró 'apt-get' para instalar el paquete .deb.".to_string())?;
+            cmd.arg(apt).args(["install", "-y", "--"]).arg(&path);
+        } else {
+            return Err("Formato de paquete Linux no compatible para instalación en 1 clic.".to_string());
+        }
+
+        let out = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+            .await
+            .map_err(|_| "Tiempo agotado instalando la actualización.".to_string())?
+            .map_err(|e| format!("No se pudo ejecutar pkexec: {e}"))?;
+        if out.status.code() == Some(126) {
+            return Err("Actualización cancelada por el usuario.".to_string());
+        }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("No se pudo instalar la actualización: {err}"));
+        }
+        Ok("Actualización verificada e instalada correctamente. Reinicia DTV Care para aplicar los cambios.".to_string())
+    }
+}
+
+/// Si en Windows hay una actualización verificada por SHA-256 pendiente, lanza su instalación silenciosa al salir.
+pub fn trigger_pending_update_on_exit(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        let settings = storage::load_settings(app).unwrap_or_default();
+        if !(settings.autopilot_enabled || settings.auto_update_app) {
+            return;
+        }
+        let Some(state) = app.try_state::<AppUpdateState>() else {
+            return;
+        };
+        if !state.pending_install_on_exit.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let path_opt = state.verified_installer_path.lock().ok().and_then(|g| g.clone());
+        let hash_opt = state.verified_sha256.lock().ok().and_then(|g| g.clone());
+        if let (Some(path), Some(hash)) = (path_opt, hash_opt) {
+            if verify_file_sha256(&path, &hash).is_ok()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+            {
+                let mut cmd = new_std_command(&path);
+                cmd.arg("/S")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = cmd.spawn();
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
+}
+
+/// Inicia los planificadores en segundo plano del Piloto Automático:
+/// - Firmas ClamAV: espera 30 s tras arrancar y repite cada 6 horas.
+/// - Actualizaciones de DTV Care (SHA-256): espera 45 s tras arrancar y repite cada 12 horas.
+/// - Mantenimiento semanal seguro: comprueba tras 90 s y cada 6 horas si han pasado >= 7 días.
+pub fn start_autopilot_schedulers(app: AppHandle) {
+    // 1. Actualización silenciosa de firmas ClamAV (30 s + cada 6 h)
+    let app_sigs = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        loop {
+            let settings = storage::load_settings(&app_sigs).unwrap_or_default();
+            if settings.eula_accepted && (settings.autopilot_enabled || settings.auto_update_signatures) {
+                if let Some(fc_state) = app_sigs.try_state::<FreshclamState>() {
+                    if !fc_state.running.load(Ordering::SeqCst) {
+                        let _ = run_freshclam_update(&app_sigs, &fc_state).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+
+    // 2. Comprobación y descarga verificada SHA-256 de DTV Care (45 s + cada 12 h)
+    let app_rel = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        loop {
+            let settings = storage::load_settings(&app_rel).unwrap_or_default();
+            if settings.eula_accepted && (settings.autopilot_enabled || settings.auto_update_app) {
+                if let Ok(info) = check_app_release(&app_rel).await {
+                    if info.update_available
+                        && info.checksums_url.is_some()
+                        && info.installer_url.is_some()
+                    {
+                        if let Some(upd_state) = app_rel.try_state::<AppUpdateState>() {
+                            match download_and_verify_app_update(&app_rel, &upd_state).await {
+                                Ok(ready) if settings.notifications_enabled => {
+                                    let _ = app_rel
+                                        .notification()
+                                        .builder()
+                                        .title("DTV Care — Actualización segura lista")
+                                        .body(format!(
+                                            "Nueva versión v{} descargada y verificada por SHA-256.",
+                                            ready.latest_version
+                                        ))
+                                        .show();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+        }
+    });
+
+    // 3. Mantenimiento semanal automático (90 s + revisión cada 6 h)
+    let app_maint = app;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        loop {
+            if let Ok(Some(summary)) = optimizer::run_weekly_auto_maintenance(&app_maint, false).await {
+                let _ = app_maint.emit(EVENT_AUTOPILOT_STATUS, summary);
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1368,27 +2056,76 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_latest_release_payload() {
+    fn parses_github_latest_release_payload_and_selects_assets() {
         let payload = r#"{
-            "tag_name": "v1.2.0",
-            "html_url": "https://github.com/DTV-Urquiza/dtv-care/releases/tag/v1.2.0",
-            "name": "DTV Care v1.2.0",
-            "published_at": "2026-12-05T12:00:00Z",
-            "body": "Mejoras en Doctor PC y System Tray."
+            "tag_name": "v2.1.0",
+            "html_url": "https://github.com/DTV-Urquiza/dtv-care/releases/tag/v2.1.0",
+            "name": "DTV Care v2.1.0",
+            "published_at": "2026-12-19T12:00:00Z",
+            "body": "Autoactualización SHA-256.",
+            "assets": [
+                { "name": "DTV.Care_2.1.0_x64-setup.exe", "browser_download_url": "https://github.com/DTV-Urquiza/dtv-care/releases/download/v2.1.0/DTV.Care_2.1.0_x64-setup.exe", "size": 20000000 },
+                { "name": "DTV.Care_2.1.0_x64_en-US.msi", "browser_download_url": "https://github.com/DTV-Urquiza/dtv-care/releases/download/v2.1.0/DTV.Care_2.1.0_x64_en-US.msi", "size": 30000000 },
+                { "name": "DTV.Care_2.1.0_amd64.deb", "browser_download_url": "https://github.com/DTV-Urquiza/dtv-care/releases/download/v2.1.0/DTV.Care_2.1.0_amd64.deb", "size": 8000000 },
+                { "name": "DTV.Care_2.1.0_amd64.AppImage", "browser_download_url": "https://github.com/DTV-Urquiza/dtv-care/releases/download/v2.1.0/DTV.Care_2.1.0_amd64.AppImage", "size": 85000000 },
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/DTV-Urquiza/dtv-care/releases/download/v2.1.0/SHA256SUMS.txt", "size": 512 }
+            ]
         }"#;
 
-        let info = parse_github_release_json(payload, "1.0.0").expect("parse release");
+        let info = parse_github_release_json(payload, "2.0.0").expect("parse release");
         assert!(info.update_available);
-        assert_eq!(info.current_version, "1.0.0");
-        assert_eq!(info.latest_version, "1.2.0");
-        assert_eq!(
-            info.release_url,
-            "https://github.com/DTV-Urquiza/dtv-care/releases/tag/v1.2.0"
-        );
-        assert_eq!(info.release_name.as_deref(), Some("DTV Care v1.2.0"));
+        assert_eq!(info.current_version, "2.0.0");
+        assert_eq!(info.latest_version, "2.1.0");
+        assert!(info.checksums_url.is_some());
+        assert_eq!(info.update_status, "available");
 
-        let up_to_date = parse_github_release_json(payload, "1.2.0").expect("parse release");
+        let rel: GithubLatestRelease = serde_json::from_str(payload).expect("deserialize assets");
+        assert_eq!(
+            select_platform_asset(&rel.assets, "windows", "").map(|a| a.name.as_str()),
+            Some("DTV.Care_2.1.0_x64-setup.exe")
+        );
+        assert_eq!(
+            select_platform_asset(&rel.assets, "linux", "deb").map(|a| a.name.as_str()),
+            Some("DTV.Care_2.1.0_amd64.deb")
+        );
+        assert_eq!(
+            select_platform_asset(&rel.assets, "linux", "appimage").map(|a| a.name.as_str()),
+            Some("DTV.Care_2.1.0_amd64.AppImage")
+        );
+
+        let up_to_date = parse_github_release_json(payload, "2.1.0").expect("parse release");
         assert!(!up_to_date.update_available);
+        assert_eq!(up_to_date.update_status, "up_to_date");
+    }
+
+    #[test]
+    fn parses_sha256sums_and_rejects_tampered_file_by_deleting_it() {
+        let dir = std::env::temp_dir().join(format!("dtv-care-sha-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("crear dir");
+        let file = dir.join("DTV.Care_2.1.0_amd64.deb");
+        let content = b"instalador-oficial-dtv-care";
+        fs::write(&file, content).expect("escribir archivo");
+
+        let real_hash = bytes_to_hex(&Sha256::digest(content));
+        let sums = format!(
+            "{real_hash}  DTV.Care_2.1.0_amd64.deb\n\
+             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *otro.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "DTV.Care_2.1.0_amd64.deb").as_deref(),
+            Some(real_hash.as_str())
+        );
+        assert!(parse_sha256sums(&sums, "inexistente.deb").is_none());
+
+        assert!(verify_file_sha256(&file, &real_hash).is_ok());
+        assert!(file.exists());
+
+        let bad_hash = "0".repeat(64);
+        assert!(verify_file_sha256(&file, &bad_hash).is_err());
+        assert!(!file.exists(), "un instalador con SHA-256 alterado debe borrarse al instante");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

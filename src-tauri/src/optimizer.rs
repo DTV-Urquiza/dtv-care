@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
+use crate::security;
 use crate::storage::{self, HistoryEntry};
 use crate::updater;
 
@@ -329,11 +330,13 @@ fn collect_chromium_cache_targets(profile_root: &Path, out: &mut Vec<CleanupTarg
                 "DawnCache",
             ] {
                 let candidate = p.join(sub);
-                if candidate.is_dir() {
-                    out.push(CleanupTarget {
-                        path: candidate,
-                        filter: TargetFilter::AllContents,
-                    });
+                if let Ok(cm) = fs::symlink_metadata(&candidate) {
+                    if !cm.file_type().is_symlink() && cm.is_dir() {
+                        out.push(CleanupTarget {
+                            path: candidate,
+                            filter: TargetFilter::AllContents,
+                        });
+                    }
                 }
             }
         }
@@ -364,11 +367,13 @@ fn collect_firefox_cache_targets(profiles_root: &Path, out: &mut Vec<CleanupTarg
         }
         for sub in ["cache2", "startupCache", "thumbnails"] {
             let candidate = profile_dir.join(sub);
-            if candidate.is_dir() {
-                out.push(CleanupTarget {
-                    path: candidate,
-                    filter: TargetFilter::AllContents,
-                });
+            if let Ok(cm) = fs::symlink_metadata(&candidate) {
+                if !cm.file_type().is_symlink() && cm.is_dir() {
+                    out.push(CleanupTarget {
+                        path: candidate,
+                        filter: TargetFilter::AllContents,
+                    });
+                }
             }
         }
     }
@@ -739,6 +744,15 @@ fn clean_target(target: &CleanupTarget) -> CleanStats {
     let mut stack = dirs_to_clean;
 
     while let Some(dir) = stack.pop() {
+        if security::has_path_traversal(&dir) {
+            continue;
+        }
+        let Ok(dm) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dm.file_type().is_symlink() || !dm.is_dir() {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             stats.skipped_files += 1;
             continue;
@@ -1810,6 +1824,11 @@ pub async fn upgrade_apps(
             }
 
             for id in &app_ids {
+                if !security::is_valid_package_id(id) {
+                    logs.push(format!("[winget] ID rechazado por validación de seguridad: {id}"));
+                    failed_ids.push(id.clone());
+                    continue;
+                }
                 let mut cmd = updater::new_tokio_command(&winget_path);
                 cmd.args([
                     "upgrade",
@@ -1923,17 +1942,17 @@ pub async fn upgrade_apps(
 
         let flatpak_ids: Vec<String> = target_apps
             .iter()
-            .filter(|a| a.source == "flatpak")
+            .filter(|a| a.source == "flatpak" && security::is_valid_package_id(&a.id))
             .map(|a| a.id.clone())
             .collect();
         let apt_ids: Vec<String> = target_apps
             .iter()
-            .filter(|a| a.source == "apt")
+            .filter(|a| a.source == "apt" && security::is_valid_package_id(&a.id))
             .map(|a| a.id.clone())
             .collect();
         let dnf_ids: Vec<String> = target_apps
             .iter()
-            .filter(|a| a.source == "dnf")
+            .filter(|a| a.source == "dnf" && security::is_valid_package_id(&a.id))
             .map(|a| a.id.clone())
             .collect();
 
@@ -1941,7 +1960,7 @@ pub async fn upgrade_apps(
             if let Some(flatpak_path) = updater::resolve_binary(app, "flatpak") {
                 for fid in &flatpak_ids {
                     let mut cmd = updater::new_tokio_command(&flatpak_path);
-                    cmd.args(["update", "-y", fid])
+                    cmd.args(["update", "-y", "--", fid])
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -1985,7 +2004,7 @@ pub async fn upgrade_apps(
                 if let Some(apt_get_path) = updater::resolve_binary(app, "apt-get") {
                     let mut cmd = updater::new_tokio_command(pkexec_path);
                     cmd.arg(&apt_get_path)
-                        .args(["install", "--only-upgrade", "-y"])
+                        .args(["install", "--only-upgrade", "-y", "--"])
                         .args(&apt_ids)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -2016,7 +2035,7 @@ pub async fn upgrade_apps(
                 if let Some(dnf_path) = updater::resolve_binary(app, "dnf") {
                     let mut cmd = updater::new_tokio_command(pkexec_path);
                     cmd.arg(&dnf_path)
-                        .args(["upgrade", "-y"])
+                        .args(["upgrade", "-y", "--"])
                         .args(&dnf_ids)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -2086,6 +2105,116 @@ pub async fn upgrade_apps(
             raw_logs: logs,
         })
     }
+}
+
+/// Comprueba si han pasado al menos 7 días desde la última marca RFC3339.
+pub fn is_weekly_maintenance_due(last_iso: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(raw) = last_iso.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return true;
+    };
+    now.signed_duration_since(parsed.with_timezone(&chrono::Utc))
+        .num_days()
+        >= 7
+}
+
+/// Ejecuta el mantenimiento automático semanal (limpieza segura sin Papelera + programas seguros sin root).
+pub async fn run_weekly_auto_maintenance(app: &AppHandle, force: bool) -> Result<Option<String>, String> {
+    let settings = storage::load_settings(app).unwrap_or_default();
+    if !settings.eula_accepted {
+        return Ok(None);
+    }
+    if !force && (!settings.autopilot_enabled || !settings.auto_weekly_maintenance) {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now();
+    if !force && !is_weekly_maintenance_due(settings.last_auto_maintenance_at.as_deref(), now) {
+        return Ok(None);
+    }
+
+    let started = Instant::now();
+    let cleanup_res = execute_cleanup(
+        app,
+        vec![
+            "user-temp".to_string(),
+            "thumbnails".to_string(),
+            "browser-cache".to_string(),
+            "installer-cache".to_string(),
+        ],
+    )
+    .await;
+
+    let freed_mb = cleanup_res.as_ref().map(|r| r.freed_mb).unwrap_or(0.0);
+
+    let apps_summary = {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(winget_path) = updater::resolve_binary(app, "winget") {
+                let mut cmd = updater::new_tokio_command(&winget_path);
+                cmd.args([
+                    "upgrade",
+                    "--all",
+                    "--silent",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                    "--disable-interactivity",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                match tokio::time::timeout(Duration::from_secs(CMD_TIMEOUT_SECS * 3), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() => "programas actualizados con winget".to_string(),
+                    Ok(Ok(_)) => "winget comprobado (sin cambios o pendiente)".to_string(),
+                    _ => "winget no pudo completarse en segundo plano".to_string(),
+                }
+            } else {
+                "winget no disponible".to_string()
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(flatpak_path) = updater::resolve_binary(app, "flatpak") {
+                let mut cmd = updater::new_tokio_command(&flatpak_path);
+                cmd.args(["update", "-y"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                match tokio::time::timeout(Duration::from_secs(CMD_TIMEOUT_SECS * 2), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() => "aplicaciones Flatpak al día".to_string(),
+                    _ => "actualización Flatpak omitida en segundo plano".to_string(),
+                }
+            } else {
+                "sin Flatpak para actualizar sin administrador".to_string()
+            }
+        }
+    };
+
+    let summary = format!(
+        "Mantenimiento semanal automático: {freed_mb:.1} MB liberados · {apps_summary}."
+    );
+
+    if let Ok(mut latest) = storage::load_settings(app) {
+        latest.last_auto_maintenance_at = Some(now.to_rfc3339());
+        latest.last_auto_maintenance_summary = Some(summary.clone());
+        let _ = storage::save_settings(app, &latest);
+    }
+
+    let _ = storage::append_history(
+        app,
+        HistoryEntry {
+            id: storage::new_uid("h-maint"),
+            date: storage::format_timestamp_es(),
+            entry_type: "maintenance".to_string(),
+            title: "Mantenimiento automático semanal".to_string(),
+            summary: summary.clone(),
+            result: "emerald".to_string(),
+            duration_label: storage::format_duration_es(started.elapsed().as_secs()),
+        },
+    );
+
+    Ok(Some(summary))
 }
 
 #[cfg(test)]

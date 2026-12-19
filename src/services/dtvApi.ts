@@ -10,9 +10,12 @@ import type {
   DependenciesReport,
   DependencyStatus,
   DiskSmartInfo,
+  DriverInstallResult,
+  DriverUpdatesReport,
   EicarTestResult,
   ExportReportResult,
   FreshclamProgressEvent,
+  HardwareCheckReport,
   HistoryEntry,
   InstallDependenciesResult,
   NetworkDiagReport,
@@ -42,6 +45,35 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** Lista blanca estricta alineada con `src-tauri/capabilities/default.json`. */
+export function isAllowedExternalUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (trimmed === "tel:+34657914376") return true;
+  if (
+    trimmed === "https://dtvurquiza.com" ||
+    trimmed.startsWith("https://dtvurquiza.com/")
+  ) {
+    return true;
+  }
+  if (
+    trimmed === "https://wa.me/34657914376" ||
+    trimmed.startsWith("https://wa.me/34657914376?") ||
+    trimmed.startsWith("https://wa.me/34657914376/")
+  ) {
+    return true;
+  }
+  if (
+    trimmed === "https://github.com/DTV-Urquiza/dtv-care" ||
+    trimmed.startsWith("https://github.com/DTV-Urquiza/dtv-care/")
+  ) {
+    return true;
+  }
+  if (trimmed.startsWith("https://accounts.google.com/")) {
+    return true;
+  }
+  return false;
+}
+
 async function tauriInvoke<T>(
   command: string,
   args?: Record<string, unknown>
@@ -51,20 +83,60 @@ async function tauriInvoke<T>(
 }
 
 /**
- * Abre una URL externa usando el plugin opener en Tauri v2
+ * Abre una URL externa validada contra lista blanca usando el plugin opener en Tauri v2
  * o una nueva pestaña segura cuando se ejecuta en navegador web.
  */
 export async function openExternalUrl(url: string): Promise<void> {
+  if (!isAllowedExternalUrl(url)) {
+    throw new Error("Enlace externo bloqueado por la política de seguridad de DTV Care.");
+  }
   if (isTauriRuntime()) {
-    try {
-      const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(url);
-      return;
-    } catch {
-      // Si el opener no responde en desarrollo, abrimos con window.open
-    }
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+    return;
+  }
+  if (url.startsWith("tel:")) {
+    window.location.href = url;
+    return;
   }
   window.open(url, "_blank", "noopener,noreferrer");
+}
+
+/** Reproduce un tono suave y agradable mediante Web Audio API para probar altavoces. */
+export async function playSpeakerTestChime(): Promise<void> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error("Este entorno no dispone de salida Web Audio para la prueba.");
+  }
+  const ctx = new AudioCtx();
+  try {
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 523.25, start: 0, dur: 0.22 }, // Do5
+      { freq: 659.25, start: 0.24, dur: 0.34 }, // Mi5
+    ];
+    for (const note of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(note.freq, now + note.start);
+      gain.gain.setValueAtTime(0.0001, now + note.start);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + note.start + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + note.start + note.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + note.start);
+      osc.stop(now + note.start + note.dur + 0.04);
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
+  } finally {
+    await ctx.close().catch(() => {});
+  }
 }
 
 /** Carga las preferencias persistentes desde `settings.json`. */
@@ -309,6 +381,41 @@ export async function getSmartHealth(refresh = false): Promise<SmartReport> {
   return tauriInvoke<SmartReport>("get_smart_health", { refresh });
 }
 
+/** Ejecuta el chequeo completo de los 7 bloques de hardware. */
+export async function runHardwareCheck(
+  allowSmartElevation = false
+): Promise<HardwareCheckReport> {
+  return tauriInvoke<HardwareCheckReport>("run_hardware_check", {
+    allowSmartElevation,
+  });
+}
+
+/** Devuelve el último chequeo de hardware en caché sin ejecutar sondas. */
+export async function getCachedHardwareReport(): Promise<HardwareCheckReport | null> {
+  return tauriInvoke<HardwareCheckReport | null>("get_cached_hardware_report");
+}
+
+/** Consulta controladores oficiales (Windows Update WHQL / Linux LVFS + repos) sin elevación. */
+export async function checkDriverUpdates(): Promise<DriverUpdatesReport> {
+  return tauriInvoke<DriverUpdatesReport>("check_driver_updates");
+}
+
+/** Instala controladores seguros con doble barrera anti-BSOD y Punto de Restauración obligatorio en Windows. */
+export async function installSafeDrivers(
+  driverIds: string[],
+  includeCriticalTechMode = false
+): Promise<DriverInstallResult> {
+  return tauriInvoke<DriverInstallResult>("install_safe_drivers", {
+    driverIds,
+    includeCriticalTechMode,
+  });
+}
+
+/** Abre Restaurar Sistema de Windows (`rstrui.exe`) para deshacer cambios de drivers. */
+export async function openSystemRestore(): Promise<string> {
+  return tauriInvoke<string>("open_system_restore");
+}
+
 /** Analiza espacio recuperable de forma segura (paso 1 sin borrar nada). */
 export async function analyzeCleanup(): Promise<CleanupAnalysisReport> {
   return tauriInvoke<CleanupAnalysisReport>("analyze_cleanup");
@@ -319,6 +426,11 @@ export async function executeCleanup(
   categoryIds: string[]
 ): Promise<CleanupExecutionReport> {
   return tauriInvoke<CleanupExecutionReport>("execute_cleanup", { categoryIds });
+}
+
+/** Ejecuta el mantenimiento automático semanal ahora mismo (actualización segura + limpieza temporal). */
+export async function runWeeklyMaintenanceNow(): Promise<string | null> {
+  return tauriInvoke<string | null>("run_weekly_maintenance_now");
 }
 
 /** Lista programas pendientes de actualizar (`winget`, `apt`, `dnf` o `flatpak`). */
@@ -334,7 +446,7 @@ export async function upgradeApps(
   return tauriInvoke<AppsUpgradeResult>("upgrade_apps", { appIds, upgradeAll });
 }
 
-/** Ejecuta la Revisión Completa en 1 Clic (análisis rápido + S.M.A.R.T. + temporales). */
+/** Ejecuta la Revisión Inteligente en 1 Clic (4 fases: virus, basura, hardware/drivers, red/seguridad). */
 export async function runOneClickCheck(): Promise<OneClickCheckResult> {
   return tauriInvoke<OneClickCheckResult>("run_one_click_check");
 }
@@ -347,6 +459,21 @@ export async function exportTechnicianReport(): Promise<ExportReportResult> {
 /** Consulta GitHub Releases (`DTV-Urquiza/dtv-care`) para detectar versiones nuevas. */
 export async function checkAppRelease(): Promise<AppReleaseInfo> {
   return tauriInvoke<AppReleaseInfo>("check_app_release");
+}
+
+/** Devuelve el estado cacheado de la última comprobación/descarga SHA-256 de actualización. */
+export async function getAppUpdateStatus(): Promise<AppReleaseInfo | null> {
+  return tauriInvoke<AppReleaseInfo | null>("get_app_update_status");
+}
+
+/** Descarga el instalador oficial y verifica su SHA-256 byte a byte frente a `SHA256SUMS.txt`. */
+export async function downloadAndVerifyAppUpdate(): Promise<AppReleaseInfo> {
+  return tauriInvoke<AppReleaseInfo>("download_and_verify_app_update");
+}
+
+/** Aplica una actualización previamente descargada y verificada por SHA-256. */
+export async function applyVerifiedUpdate(relaunch = true): Promise<string> {
+  return tauriInvoke<string>("apply_verified_update", { relaunch });
 }
 
 /** Suscripción a eventos en vivo del análisis antivirus (`scan-progress`). */
@@ -367,6 +494,22 @@ export async function onFreshclamProgress(
   );
 }
 
+/** Suscripción a eventos de estado de autoactualización verificada por SHA-256. */
+export async function onAppUpdateStatus(
+  handler: (info: AppReleaseInfo) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<AppReleaseInfo>("app-update-status", (e) => handler(e.payload));
+}
+
+/** Suscripción a eventos de resumen del Piloto Automático en segundo plano. */
+export async function onAutopilotStatusChanged(
+  handler: (summary: string) => void
+): Promise<UnlistenFn> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<string>("autopilot-status-changed", (e) => handler(e.payload));
+}
+
 /** Suscripción a eventos de nuevas unidades extraíbles (`usb-detected`). */
 export async function onUsbDetected(
   handler: (event: UsbDetectedEvent) => void
@@ -375,7 +518,7 @@ export async function onUsbDetected(
   return listen<UsbDetectedEvent>("usb-detected", (e) => handler(e.payload));
 }
 
-/** Suscripción al progreso unificado de Revisión Completa en 1 Clic. */
+/** Suscripción al progreso unificado de Revisión Inteligente en 1 Clic (4 fases). */
 export async function onOneClickProgress(
   handler: (event: OneClickProgressEvent) => void
 ): Promise<UnlistenFn> {
@@ -506,6 +649,8 @@ export interface TechnicianReportInput {
   networkReport?: NetworkDiagReport | null;
   startupReport?: StartupListReport | null;
   accountStatus?: AccountStatus | null;
+  hardwareReport?: HardwareCheckReport | null;
+  driverReport?: DriverUpdatesReport | null;
 }
 
 /** Genera el contenido del informe técnico .txt para enviar al taller de DTV Urquiza. */
@@ -534,6 +679,31 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
           )
           .join("\n");
 
+  const hardwareLines = !input.hardwareReport
+    ? "  (Chequeo de hardware aún no ejecutado en esta sesión)"
+    : [
+        `  Estado general : ${input.hardwareReport.overallLevel.toUpperCase()} (${input.hardwareReport.checkedAt})`,
+        ...(input.hardwareReport.hasIssues
+          ? [`  Avisos         : ${input.hardwareReport.issuesList.join(" · ")}`]
+          : []),
+        ...input.hardwareReport.components.map(
+          (c) => `  - [${c.level.toUpperCase()}] ${c.name}: ${c.statusLabel} — ${c.summary}`
+        ),
+      ].join("\n");
+
+  const driversLines = !input.driverReport
+    ? "  (Revisión de drivers aún no ejecutada en esta sesión)"
+    : [
+        `  Fuente oficial : ${input.driverReport.officialSourceLabel}`,
+        `  Resumen        : ${input.driverReport.summary}`,
+        ...input.driverReport.safeDrivers.map(
+          (d) => `  - [SEGURO] ${d.name} (${d.category})`
+        ),
+        ...input.driverReport.criticalDrivers.map(
+          (d) => `  - [CRÍTICO/BLOQUEADO] ${d.name} (${d.category})`
+        ),
+      ].join("\n");
+
   const quarantineLines =
     input.quarantine.length === 0
       ? "  (Sin archivos en cuarentena)"
@@ -560,7 +730,7 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
     : "  Puntuación       : Pendiente";
 
   const realtimeLine = input.realtimeStatus
-    ? `  Escudo Tiempo R. : ${input.realtimeStatus.enabled ? "ACTIVO" : "PAUSADO"} (${input.realtimeStatus.filesProtectedToday} hoy)`
+    ? `  Escudo Tiempo R. : ${input.realtimeStatus.enabled ? "ACTIVO" : "PAUSADO"} (${input.realtimeStatus.protectedUnitsCount} unidades · ${input.realtimeStatus.filesProtectedToday} hoy)`
     : "  Escudo Tiempo R. : N/D";
 
   const netLine = input.networkReport
@@ -578,6 +748,7 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
     `Empresa SAT   : ${BRANDING.company}`,
     `Especialidad  : ${BRANDING.specialty}`,
     `Dirección     : ${BRANDING.address}`,
+    `Teléfono SAT  : ${BRANDING.phoneDisplay}`,
     `Web / Contacto: ${BRANDING.website} | ${BRANDING.whatsapp}`,
     `Fecha informe : ${now}`,
     "",
@@ -602,11 +773,19 @@ export function generateTechnicianReport(input: TechnicianReportInput): string {
     sub,
     disksLines,
     "",
-    `4. CUARENTENA (.dtvq) — ${input.quarantine.length} elemento(s)`,
+    "4. CHEQUEO COMPLETO DE HARDWARE",
+    sub,
+    hardwareLines,
+    "",
+    "5. DRIVERS OFICIALES Y BARRERA ANTI-BSOD",
+    sub,
+    driversLines,
+    "",
+    `6. CUARENTENA (.dtvq) — ${input.quarantine.length} elemento(s)`,
     sub,
     quarantineLines,
     "",
-    "5. ÚLTIMOS EVENTOS REGISTRADOS",
+    "7. ÚLTIMOS EVENTOS REGISTRADOS",
     sub,
     historyLines,
     "",

@@ -1,25 +1,33 @@
 /**
- * Tipos compartidos de la interfaz de DTV Care v2.0.0 enlazados con los comandos IPC de Tauri v2.
+ * Tipos compartidos de la interfaz de DTV Care v2.1.0 enlazados con los comandos IPC de Tauri v2.
  */
 
 export type NavTab =
   | "inicio"
-  | "antivirus"
-  | "doctor-pc"
-  | "cuarentena"
-  | "historial"
+  | "proteccion"
+  | "mantenimiento"
+  | "actividad"
   | "ajustes";
 
-export type DoctorPcTab = "smart" | "cleanup" | "updater" | "startup" | "network";
+export type DoctorPcTab =
+  | "hardware"
+  | "smart"
+  | "drivers"
+  | "cleanup"
+  | "startup"
+  | "network";
 
-export type SettingsTab = "account" | "realtime" | "general" | "engine";
+export type ActividadTab = "historial" | "cuarentena";
 
 export type ThemeMode = "light" | "dark" | "system";
 
 export type RealtimeActionMode = "quarantine" | "alert";
 
-/** Semáforo de estado utilizado en seguridad, salud del equipo, red y discos S.M.A.R.T. */
+/** Semáforo de estado utilizado en seguridad, salud del equipo, red, hardware y discos S.M.A.R.T. */
 export type HealthLevel = "emerald" | "amber" | "rose";
+
+/** Nivel semafórico ampliado para componentes que pueden ser neutrales (ej. PC de sobremesa sin batería). */
+export type HardwareComponentLevel = HealthLevel | "neutral";
 
 /** Estado de disponibilidad de las herramientas nativas del sistema. */
 export interface DependencyStatus {
@@ -101,7 +109,7 @@ export interface SystemMetrics {
   cpuModel?: string;
 }
 
-/** Resumen del estado de protección antivirus mostrado en Inicio y Antivirus. */
+/** Resumen del estado de protección antivirus mostrado en Inicio y Protección. */
 export interface SecurityOverview {
   level: HealthLevel;
   headline: string;
@@ -133,6 +141,8 @@ export interface RealtimeShieldStatus {
   actionMode: RealtimeActionMode;
   watchedFolders: string[];
   usbWatchedFolders: string[];
+  protectedUnitsCount: number;
+  degradedFolders: string[];
   exclusionsCount: number;
   filesProtectedToday: number;
   threatsBlockedToday: number;
@@ -141,6 +151,82 @@ export interface RealtimeShieldStatus {
   lastScannedAt: string | null;
   queueDepth: number;
   recentEvents: RealtimeThreatEvent[];
+}
+
+/** Diagnóstico individual de uno de los 7 bloques de hardware (`hardware_check.rs`). */
+export interface HardwareComponentStatus {
+  id: "cpu" | "ram" | "disks" | "battery" | "thermals" | "gpu" | "peripherals" | string;
+  name: string;
+  level: HardwareComponentLevel;
+  statusLabel: string;
+  summary: string;
+  metrics: string[];
+  issueLabel: string | null;
+  supportsSpeakerTest: boolean;
+}
+
+/** Informe completo del Chequeo de Hardware en 1 Clic. */
+export interface HardwareCheckReport {
+  overallLevel: HealthLevel;
+  hasIssues: boolean;
+  ctaTitle: string | null;
+  issuesList: string[];
+  whatsappAlertUrl: string;
+  components: HardwareComponentStatus[];
+  ramTestPassed: boolean;
+  batteryPercent: number | null;
+  maxTempC: number | null;
+  checkedAt: string;
+}
+
+/** Clasificación anti-BSOD de un controlador o actualización de firmware. */
+export type DriverRisk = "safe" | "critical";
+
+/** Controlador o actualización oficial detectada (`driver_updater.rs`). */
+export interface DriverUpdateItem {
+  id: string;
+  name: string;
+  category: string;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  source: string;
+  risk: DriverRisk;
+  blockedByAntiBsod: boolean;
+  warningLabel: string | null;
+  reason: string;
+  selected: boolean;
+}
+
+/** Dispositivo de hardware con estado anómalo (solo informativo). */
+export interface DeviceIssueItem {
+  name: string;
+  className: string;
+  status: string;
+  detail: string;
+}
+
+/** Informe completo de controladores oficiales y barrera anti-BSOD. */
+export interface DriverUpdatesReport {
+  platform: string;
+  safeDrivers: DriverUpdateItem[];
+  criticalDrivers: DriverUpdateItem[];
+  deviceIssues: DeviceIssueItem[];
+  acConnected: boolean | null;
+  restoreSupported: boolean;
+  officialSourceLabel: string;
+  summary: string;
+  checkedAt: string;
+  rawLogs: string[];
+}
+
+/** Resultado al instalar drivers seguros (o técnicos autorizados). */
+export interface DriverInstallResult {
+  success: boolean;
+  restorePointCreated: boolean;
+  installedIds: string[];
+  blockedIds: string[];
+  message: string;
+  rawLogs: string[];
 }
 
 /** Programa configurado en el arranque del usuario. */
@@ -259,16 +345,19 @@ export interface SendReportResult {
   sentAt: string;
 }
 
-/** Progreso de la acción principal "Revisión Completa en 1 Clic". */
+/** Progreso de la acción principal "Revisión Inteligente en 1 Clic" (4 fases). */
 export interface OneClickCheckState {
   running: boolean;
   progress: number;
   currentStep: string;
+  stepIndex?: number;
+  totalSteps?: number;
   lastCompletedAt: string | null;
   summary: string | null;
+  lastResult?: OneClickCheckResult | null;
 }
 
-/** Evento de progreso unificado emitido durante la Revisión Completa en 1 Clic. */
+/** Evento de progreso unificado emitido durante la Revisión Inteligente en 1 Clic. */
 export interface OneClickProgressEvent {
   running: boolean;
   progress: number;
@@ -444,7 +533,7 @@ export interface AppsUpgradeResult {
   rawLogs: string[];
 }
 
-/** Resultado final de la Revisión Completa en 1 Clic. */
+/** Resultado final de la Revisión Inteligente en 1 Clic (4 fases). */
 export interface OneClickCheckResult {
   level: HealthLevel;
   summary: string;
@@ -452,6 +541,12 @@ export interface OneClickCheckResult {
   metrics: SystemMetrics;
   smartReport: SmartReport;
   cleanupReport: CleanupAnalysisReport;
+  hardwareReport: HardwareCheckReport;
+  driverSummary: string;
+  driverSafeCount: number;
+  driverCriticalCount: number;
+  networkReport: NetworkDiagReport;
+  auditReport: SecurityAuditReport;
   scanSkippedReason: string | null;
   scannedFiles: number;
   threatsFound: number;
@@ -463,7 +558,14 @@ export interface ExportReportResult {
   path: string | null;
 }
 
-/** Resultado de consultar la última versión pública en GitHub Releases. */
+export type AppUpdateStatus =
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "failed";
+
+/** Resultado de consultar y verificar (SHA-256) la última versión pública en GitHub Releases. */
 export interface AppReleaseInfo {
   currentVersion: string;
   latestVersion: string;
@@ -473,6 +575,14 @@ export interface AppReleaseInfo {
   publishedAt: string | null;
   notesPreview: string | null;
   statusMessage: string;
+  installerName?: string | null;
+  installerUrl?: string | null;
+  checksumsUrl?: string | null;
+  installerSizeBytes?: number | null;
+  downloadedPath?: string | null;
+  verifiedSha256?: string | null;
+  updateStatus: AppUpdateStatus;
+  pendingInstallOnExit: boolean;
 }
 
 /** Archivo aislado en formato propietario .dtvq dentro de la cuarentena. */
@@ -494,7 +604,10 @@ export type HistoryEntryType =
   | "eicar"
   | "one-click"
   | "realtime"
-  | "account";
+  | "account"
+  | "maintenance"
+  | "hardware"
+  | "drivers";
 
 /** Entrada cronológica de eventos realizados desde DTV Care. */
 export interface HistoryEntry {
@@ -526,4 +639,11 @@ export interface AppSettings {
   eulaAccepted: boolean;
   eulaVersion: string;
   eulaAcceptedAt: string | null;
+  autopilotEnabled: boolean;
+  autoUpdateApp: boolean;
+  autoUpdateSignatures: boolean;
+  autoWeeklyMaintenance: boolean;
+  lastAutoMaintenanceAt: string | null;
+  lastAutoMaintenanceSummary: string | null;
+  technicianUnlockCriticalDrivers: boolean;
 }

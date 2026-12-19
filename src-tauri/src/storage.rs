@@ -12,13 +12,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::security;
+
 const SETTINGS_FILE: &str = "settings.json";
 const HISTORY_FILE: &str = "history.json";
 const QUARANTINE_FILE: &str = "quarantine.json";
 const REALTIME_STATS_FILE: &str = "realtime_stats.json";
 const MAX_HISTORY_ENTRIES: usize = 200;
 /// Versión vigente del Acuerdo de Licencia (GNU GPLv3) y Privacidad local.
-pub const CURRENT_EULA_VERSION: &str = "2.0.0";
+pub const CURRENT_EULA_VERSION: &str = "2.1.0";
 
 static STORAGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +94,27 @@ pub struct AppSettings {
     /// Número total de limpiezas seguras completadas.
     #[serde(default, alias = "total_cleanups_count")]
     pub total_cleanups_count: u64,
+    /// Modo Piloto Automático (actualizaciones de app, firmas y mantenimiento semanal).
+    #[serde(default = "default_true", alias = "autopilot_enabled")]
+    pub autopilot_enabled: bool,
+    /// Actualización automática verificada por SHA-256 de DTV Care.
+    #[serde(default = "default_true", alias = "auto_update_app")]
+    pub auto_update_app: bool,
+    /// Actualización automática de firmas ClamAV cada 6 horas.
+    #[serde(default = "default_true", alias = "auto_update_signatures")]
+    pub auto_update_signatures: bool,
+    /// Mantenimiento automático semanal (limpieza segura y programas sin root).
+    #[serde(default = "default_true", alias = "auto_weekly_maintenance")]
+    pub auto_weekly_maintenance: bool,
+    /// Marca ISO RFC3339 del último mantenimiento automático semanal.
+    #[serde(default, alias = "last_auto_maintenance_at")]
+    pub last_auto_maintenance_at: Option<String>,
+    /// Resumen legible del último mantenimiento automático semanal.
+    #[serde(default, alias = "last_auto_maintenance_summary")]
+    pub last_auto_maintenance_summary: Option<String>,
+    /// Desbloqueo avanzado (solo técnicos) para drivers críticos en Opciones Avanzadas.
+    #[serde(default, alias = "technician_unlock_critical_drivers")]
+    pub technician_unlock_critical_drivers: bool,
     /// Indica si el usuario aceptó el acuerdo de licencia GPLv3 y la política de privacidad local.
     #[serde(default, alias = "eula_accepted")]
     pub eula_accepted: bool,
@@ -120,6 +143,13 @@ impl Default for AppSettings {
             google_client_id_override: None,
             total_freed_bytes: 0,
             total_cleanups_count: 0,
+            autopilot_enabled: true,
+            auto_update_app: true,
+            auto_update_signatures: true,
+            auto_weekly_maintenance: true,
+            last_auto_maintenance_at: None,
+            last_auto_maintenance_summary: None,
+            technician_unlock_critical_drivers: false,
             eula_accepted: false,
             eula_version: default_eula_version(),
             eula_accepted_at: None,
@@ -213,14 +243,13 @@ pub struct QuarantineItem {
     pub size_kb: u64,
 }
 
-/// Devuelve el directorio `app_data_dir` de la aplicación y lo crea si no existe.
+/// Devuelve el directorio `app_data_dir` de la aplicación y lo crea con permisos privados (`0o700` en Unix).
 pub fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("No se pudo resolver app_data_dir: {e}"))?;
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("No se pudo crear el directorio de datos ({}): {e}", dir.display()))?;
+    security::enforce_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -232,11 +261,21 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> Result<(), Stri
 
 /// Versión interna sin bloqueo para operaciones compuestas de lectura-modificación-escritura.
 pub(crate) fn write_json_atomic_unlocked<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
+    if security::has_path_traversal(path) {
+        return Err("Ruta JSON rechazada por seguridad.".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Rechazado por seguridad: '{}' es un enlace simbólico.",
+                path.display()
+            ));
+        }
+    }
     let parent = path
         .parent()
         .ok_or_else(|| format!("La ruta destino '{}' carece de directorio padre", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("No se pudo crear el directorio '{}': {e}", parent.display()))?;
+    security::enforce_private_dir(parent)?;
 
     let payload = serde_json::to_vec_pretty(data)
         .map_err(|e| format!("Error al serializar JSON para '{}': {e}", path.display()))?;
@@ -252,9 +291,14 @@ pub(crate) fn write_json_atomic_unlocked<T: Serialize>(path: &Path, data: &T) ->
     let tmp_path = parent.join(format!("{file_name}.tmp.{}.{nanos}", std::process::id()));
 
     let write_res = (|| -> Result<(), String> {
-        let mut tmp_file: File = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file: File = opts
             .open(&tmp_path)
             .map_err(|e| format!("No se pudo crear archivo temporal '{}': {e}", tmp_path.display()))?;
         tmp_file
@@ -283,6 +327,7 @@ pub(crate) fn write_json_atomic_unlocked<T: Serialize>(path: &Path, data: &T) ->
                 let _ = fs::remove_file(path);
             }
             if fs::rename(&tmp_path, path).is_ok() {
+                let _ = security::enforce_private_file(path);
                 return Ok(());
             }
         }
@@ -293,6 +338,7 @@ pub(crate) fn write_json_atomic_unlocked<T: Serialize>(path: &Path, data: &T) ->
         ));
     }
 
+    let _ = security::enforce_private_file(path);
     Ok(())
 }
 
@@ -306,8 +352,19 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Resul
 pub(crate) fn read_json_or_default_unlocked<T: DeserializeOwned + Default>(
     path: &Path,
 ) -> Result<T, String> {
-    if !path.exists() {
-        return Ok(T::default());
+    if security::has_path_traversal(path) {
+        return Err("Ruta JSON rechazada por seguridad.".to_string());
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => return Err(format!("No se pudo inspeccionar '{}': {err}", path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Rechazado por seguridad: '{}' no es un archivo regular.",
+            path.display()
+        ));
     }
     let content = fs::read(path)
         .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
@@ -490,7 +547,12 @@ mod tests {
         assert!(initial.start_minimized);
         assert!(initial.realtime_shield_enabled);
         assert_eq!(initial.realtime_action, "quarantine");
-        assert_eq!(initial.eula_version, "2.0.0");
+        assert_eq!(initial.eula_version, "2.1.0");
+        assert!(initial.autopilot_enabled);
+        assert!(initial.auto_update_app);
+        assert!(initial.auto_update_signatures);
+        assert!(initial.auto_weekly_maintenance);
+        assert!(!initial.technician_unlock_critical_drivers);
 
         let updated = AppSettings {
             theme: "dark".to_string(),
@@ -507,6 +569,13 @@ mod tests {
             google_client_id_override: None,
             total_freed_bytes: 10_485_760,
             total_cleanups_count: 2,
+            autopilot_enabled: true,
+            auto_update_app: true,
+            auto_update_signatures: true,
+            auto_weekly_maintenance: true,
+            last_auto_maintenance_at: None,
+            last_auto_maintenance_summary: None,
+            technician_unlock_critical_drivers: false,
             eula_accepted: true,
             eula_version: CURRENT_EULA_VERSION.to_string(),
             eula_accepted_at: Some("12/12/2026, 21:30".to_string()),

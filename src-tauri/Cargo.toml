@@ -1,6 +1,6 @@
 [package]
 name = "dtv-care"
-version = "2.0.0"
+version = "2.1.0"
 description = "DTV Care — Antivirus y Mantenimiento Inteligente"
 authors = ["José Guerrero — DTV Urquiza S.L."]
 license = "GPL-3.0-only"
@@ -20,7 +20,6 @@ tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-shell = "2"
 tokio = { version = "1", features = ["full"] }
 sysinfo = "0.40"
 serde = { version = "1", features = ["derive"] }

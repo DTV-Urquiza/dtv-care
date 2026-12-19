@@ -14,6 +14,7 @@ use std::time::{Duration, Instant as StdInstant, SystemTime};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use sysinfo::{DiskRefreshKind, Disks};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
@@ -71,6 +72,10 @@ pub struct RealtimeShieldStatus {
     pub action_mode: String,
     pub watched_folders: Vec<String>,
     pub usb_watched_folders: Vec<String>,
+    /// Total de carpetas personales, particiones secundarias y USB protegidos automáticamente.
+    pub protected_units_count: usize,
+    /// Unidades grandes en Linux que degradaron a vigilancia superficial por límite `inotify`.
+    pub degraded_folders: Vec<String>,
     pub exclusions_count: usize,
     pub files_protected_today: u64,
     pub threats_blocked_today: u64,
@@ -118,6 +123,8 @@ impl RealtimeShieldState {
             action_mode: normalize_action_mode(&settings.realtime_action),
             watched_folders: Vec::new(),
             usb_watched_folders: Vec::new(),
+            protected_units_count: 0,
+            degraded_folders: Vec::new(),
             exclusions_count: settings.exclusions.len(),
             files_protected_today: stats.files_protected_today,
             threats_blocked_today: stats.threats_blocked_today,
@@ -150,6 +157,8 @@ impl RealtimeShieldState {
                 action_mode: "quarantine".to_string(),
                 watched_folders: Vec::new(),
                 usb_watched_folders: Vec::new(),
+                protected_units_count: 0,
+                degraded_folders: Vec::new(),
                 exclusions_count: 0,
                 files_protected_today: 0,
                 threats_blocked_today: 0,
@@ -342,8 +351,140 @@ pub fn is_incomplete_or_temp_file_name(path: &Path) -> bool {
     false
 }
 
+/// Exclusiones inteligentes automáticas del sistema operativo y cachés pesadas (estabilidad + mínimo consumo).
+pub fn is_system_or_cache_excluded(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let lower = raw.to_ascii_lowercase();
+
+    // Nombres de carpeta/archivo excluidos en cualquier sistema (separando por `/` tras normalizar `\`).
+    for seg in lower.split('/') {
+        if matches!(
+            seg,
+            ".git"
+                | "node_modules"
+                | ".cache"
+                | "gpucache"
+                | "shadercache"
+                | "code cache"
+                | "cache2"
+                | "$recycle.bin"
+                | "system volume information"
+                | "pagefile.sys"
+                | "hiberfil.sys"
+                | "swapfile.sys"
+        ) {
+            return true;
+        }
+    }
+
+    // Rutas críticas Unix/Linux (preservando /run/media/* para USB en Fedora)
+    const LINUX_EXCLUDED: &[&str] = &[
+        "/proc", "/sys", "/dev", "/run", "/tmp", "/var", "/snap", "/boot",
+    ];
+    for prefix in LINUX_EXCLUDED {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            if *prefix == "/run" && (lower == "/run/media" || lower.starts_with("/run/media/")) {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    // Rutas críticas Windows (cualquier letra de unidad)
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &lower[2..];
+        if rest == "/windows"
+            || rest.starts_with("/windows/")
+            || rest == "/programdata"
+            || rest.starts_with("/programdata/")
+            || rest.contains("/appdata/local/temp")
+            || rest.contains("/appdata/local/google/chrome/user data/default/cache")
+            || rest.contains("/appdata/local/microsoft/edge/user data/default/cache")
+            || rest.contains("/appdata/local/mozilla/firefox/profiles/")
+                && rest.contains("/cache2")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Selecciona automáticamente todas las unidades secundarias/particiones de datos y USB montados.
+pub fn select_auto_watched_volumes(
+    mounts: &[(PathBuf, String, bool)],
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (mount, fs_name, is_removable) in mounts {
+        if mount.as_os_str().is_empty() {
+            continue;
+        }
+        let fs_lower = fs_name.trim().to_ascii_lowercase();
+        if matches!(
+            fs_lower.as_str(),
+            "tmpfs" | "devtmpfs" | "squashfs" | "overlay" | "proc" | "sysfs" | "cgroup2" | "autofs"
+        ) {
+            continue;
+        }
+
+        let m_str = mount.to_string_lossy().replace('\\', "/");
+        let m_lower = m_str.trim_end_matches('/').to_ascii_lowercase();
+
+        let include = if is_windows {
+            let sys_drive = std::env::var("SystemDrive")
+                .unwrap_or_else(|_| "C:".to_string())
+                .to_ascii_lowercase();
+            if *is_removable {
+                true
+            } else {
+                // Todas las unidades secundarias distintas de la unidad del sistema (p. ej. D:\, E:\)
+                m_lower.len() == 2
+                    && m_lower.as_bytes()[1] == b':'
+                    && m_lower != sys_drive
+            }
+        } else {
+            if *is_removable {
+                m_lower != "/" && !m_lower.starts_with("/boot") && !m_lower.starts_with("/snap")
+            } else {
+                m_lower.starts_with("/mnt/")
+                    || m_lower.starts_with("/media/")
+                    || m_lower.starts_with("/run/media/")
+                    || m_lower.starts_with("/data")
+                    || m_lower.starts_with("/datos")
+            }
+        };
+
+        if include && !is_system_or_cache_excluded(mount) && seen.insert(mount.clone()) {
+            selected.push(mount.clone());
+        }
+    }
+
+    selected
+}
+
+fn discover_secondary_volumes() -> Vec<PathBuf> {
+    let Ok(disks) = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing()) else {
+        return Vec::new();
+    };
+    let mounts: Vec<(PathBuf, String, bool)> = disks
+        .iter()
+        .map(|d| {
+            (
+                d.mount_point().to_path_buf(),
+                d.file_system().to_string_lossy().to_string(),
+                d.is_removable(),
+            )
+        })
+        .collect();
+    select_auto_watched_volumes(&mounts, cfg!(target_os = "windows"))
+}
+
 /// Filtra inteligentemente rutas antes de encolar un análisis en tiempo real:
-/// descarta descargas incompletas, archivos > 50 MB, carpetas internas, symlinks y exclusiones.
+/// descarta descargas incompletas, rutas del SO/cachés, archivos > 50 MB, carpetas internas, symlinks y exclusiones.
 pub fn should_ignore_realtime_path(
     path: &Path,
     exclusions: &[String],
@@ -358,6 +499,10 @@ pub fn should_ignore_realtime_path(
         if !internal.as_os_str().is_empty() && path.starts_with(internal) {
             return true;
         }
+    }
+
+    if is_system_or_cache_excluded(path) {
+        return true;
     }
 
     if is_incomplete_or_temp_file_name(path) {
@@ -383,7 +528,7 @@ pub fn should_ignore_realtime_path(
     false
 }
 
-/// Calcula todas las carpetas base + personalizadas + USB a vigilar en tiempo real.
+/// Calcula automáticamente todas las carpetas personales del usuario + unidades secundarias + personalizadas + USB.
 pub fn resolve_watched_directories(
     app: &AppHandle,
     custom_dirs: &[String],
@@ -393,6 +538,9 @@ pub fn resolve_watched_directories(
     let mut seen = HashSet::new();
 
     let mut try_push = |candidate: PathBuf| {
+        if is_system_or_cache_excluded(&candidate) {
+            return;
+        }
         if candidate.is_dir() {
             let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
             if seen.insert(key) {
@@ -406,6 +554,18 @@ pub fn resolve_watched_directories(
     }
     if let Ok(desk) = app.path().desktop_dir() {
         try_push(desk);
+    }
+    if let Ok(docs) = app.path().document_dir() {
+        try_push(docs);
+    }
+    if let Ok(pics) = app.path().picture_dir() {
+        try_push(pics);
+    }
+    if let Ok(vids) = app.path().video_dir() {
+        try_push(vids);
+    }
+    for vol in discover_secondary_volumes() {
+        try_push(vol);
     }
     for raw in custom_dirs {
         let trimmed = raw.trim();
@@ -540,7 +700,7 @@ async fn scan_single_file(
 
     if let Some(clamdscan) = clamd_cache.resolve(app).await {
         let mut cmd = updater::new_tokio_command(&clamdscan);
-        cmd.args(["--fdpass", "--no-summary"])
+        cmd.args(["--fdpass", "--no-summary", "--"])
             .arg(file_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -616,6 +776,7 @@ async fn scan_single_file(
             "--no-summary",
             "--max-filesize=50M",
             "--max-scansize=100M",
+            "--",
         ])
         .arg(file_path)
         .stdin(Stdio::null())
@@ -655,11 +816,21 @@ async fn scan_single_file(
     }
 }
 
+fn is_inotify_limit_error(err: &notify::Error) -> bool {
+    if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+        return true;
+    }
+    if let notify::ErrorKind::Io(io_err) = &err.kind {
+        return io_err.raw_os_error() == Some(28);
+    }
+    false
+}
+
 fn sync_watcher_paths(
     watcher: &mut RecommendedWatcher,
     currently_watched: &mut HashSet<PathBuf>,
     desired_dirs: Vec<PathBuf>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let desired_set: HashSet<PathBuf> = desired_dirs.iter().cloned().collect();
 
     let to_remove: Vec<PathBuf> = currently_watched
@@ -673,18 +844,31 @@ fn sync_watcher_paths(
     }
 
     let mut active_labels = Vec::new();
+    let mut degraded_labels = Vec::new();
     for path in desired_dirs {
         if !currently_watched.contains(&path) {
-            if watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
-                currently_watched.insert(path.clone());
-                active_labels.push(path.to_string_lossy().to_string());
+            match watcher.watch(&path, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    currently_watched.insert(path.clone());
+                    active_labels.push(path.to_string_lossy().to_string());
+                }
+                Err(err) if is_inotify_limit_error(&err) => {
+                    // Protección ante límite inotify (ENOSPC): degrada esa unidad a vigilancia superficial
+                    if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+                        currently_watched.insert(path.clone());
+                        let label = path.to_string_lossy().to_string();
+                        active_labels.push(label.clone());
+                        degraded_labels.push(label);
+                    }
+                }
+                Err(_) => {}
             }
         } else {
             active_labels.push(path.to_string_lossy().to_string());
         }
     }
 
-    active_labels
+    (active_labels, degraded_labels)
 }
 
 fn build_internal_ignored_dirs(app: &AppHandle) -> Vec<PathBuf> {
@@ -844,9 +1028,8 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
 
                     if current_settings.notifications_enabled {
                         let body = if action_taken == "quarantined" {
-                            format!(
-                                "Se bloqueó y aisló en Cuarentena (.dtvq): {file_name} ({threat_name})."
-                            )
+                            "DTV Care ha bloqueado y aislado un archivo peligroso automáticamente. Tu equipo sigue protegido."
+                                .to_string()
                         } else {
                             format!(
                                 "Archivo sospechoso detectado: {file_name} ({threat_name}). Revisa la app."
@@ -934,13 +1117,15 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
             .map(|g| g.usb_mounts.clone())
             .unwrap_or_default();
 
-        if initial_settings.realtime_shield_enabled {
+        if initial_settings.eula_accepted && initial_settings.realtime_shield_enabled {
             let targets = resolve_watched_directories(
                 &app,
                 &initial_settings.realtime_watched_dirs,
                 &initial_usb,
             );
-            let active_labels = sync_watcher_paths(&mut watcher, &mut watched_set, targets);
+            let (active_labels, degraded_labels) =
+                sync_watcher_paths(&mut watcher, &mut watched_set, targets);
+            let protected_count = active_labels.len();
             let engine_name = if probe_clamd_daemon(&app).await.is_some() {
                 "clamd"
             } else if updater::resolve_binary(&app, "clamscan").is_some() {
@@ -949,14 +1134,18 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
                 "unavailable"
             };
             state.update_status(Some(&app), |s| {
-                s.active_watching = !active_labels.is_empty();
+                s.active_watching = protected_count > 0;
                 s.watched_folders = active_labels;
+                s.protected_units_count = protected_count;
+                s.degraded_folders = degraded_labels;
                 s.engine = engine_name.to_string();
             });
         } else {
             state.update_status(Some(&app), |s| {
                 s.active_watching = false;
                 s.watched_folders = Vec::new();
+                s.protected_units_count = 0;
+                s.degraded_folders = Vec::new();
             });
         }
 
@@ -978,17 +1167,21 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
                         ControlMsg::UpdateUsbMounts => settings_now,
                     };
 
-                    if effective_settings.realtime_shield_enabled {
+                    if effective_settings.eula_accepted && effective_settings.realtime_shield_enabled {
                         let targets = resolve_watched_directories(
                             &app,
                             &effective_settings.realtime_watched_dirs,
                             &usb_now,
                         );
-                        let active_labels = sync_watcher_paths(&mut watcher, &mut watched_set, targets);
+                        let (active_labels, degraded_labels) =
+                            sync_watcher_paths(&mut watcher, &mut watched_set, targets);
+                        let protected_count = active_labels.len();
                         state.update_status(Some(&app), |s| {
                             s.enabled = true;
-                            s.active_watching = !active_labels.is_empty();
+                            s.active_watching = protected_count > 0;
                             s.watched_folders = active_labels;
+                            s.protected_units_count = protected_count;
+                            s.degraded_folders = degraded_labels;
                             s.action_mode = normalize_action_mode(&effective_settings.realtime_action);
                             s.exclusions_count = effective_settings.exclusions.len();
                         });
@@ -996,9 +1189,11 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
                         pending_debounce.clear();
                         let _ = sync_watcher_paths(&mut watcher, &mut watched_set, Vec::new());
                         state.update_status(Some(&app), |s| {
-                            s.enabled = false;
+                            s.enabled = effective_settings.realtime_shield_enabled;
                             s.active_watching = false;
                             s.watched_folders = Vec::new();
+                            s.protected_units_count = 0;
+                            s.degraded_folders = Vec::new();
                             s.queue_depth = 0;
                         });
                     }
@@ -1014,6 +1209,9 @@ pub fn start_realtime_shield(app: AppHandle, state: RealtimeShieldState) {
                         }
                         let deadline = TokioInstant::now() + Duration::from_millis(DEBOUNCE_MILLIS);
                         for path in event.paths {
+                            if is_system_or_cache_excluded(&path) {
+                                continue;
+                            }
                             if is_incomplete_or_temp_file_name(&path) {
                                 continue;
                             }
@@ -1083,14 +1281,16 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "dtv-care-rt-test-{prefix}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "dtv-care-rt-test-{prefix}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
         fs::create_dir_all(&dir).expect("crear directorio temporal");
         dir
     }
@@ -1198,5 +1398,47 @@ mod tests {
         cache.insert_clean(p.clone(), 512, Some(t));
         assert!(cache.is_recently_clean(&p, 512, Some(t)));
         assert!(!cache.is_recently_clean(&p, 1024, Some(t)));
+    }
+
+    #[test]
+    fn excludes_os_and_caches_while_keeping_run_media_usb() {
+        assert!(is_system_or_cache_excluded(Path::new("/proc/self/status")));
+        assert!(is_system_or_cache_excluded(Path::new("/sys/class/power_supply")));
+        assert!(is_system_or_cache_excluded(Path::new("/var/log/messages")));
+        assert!(is_system_or_cache_excluded(Path::new("/home/pepe/.cache/mozilla")));
+        assert!(is_system_or_cache_excluded(Path::new("/home/pepe/proyecto/node_modules/pkg")));
+        assert!(is_system_or_cache_excluded(Path::new("/home/pepe/proyecto/.git/objects")));
+        assert!(is_system_or_cache_excluded(Path::new(r"C:\Windows\System32\kernel32.dll")));
+        assert!(is_system_or_cache_excluded(Path::new(r"C:\$Recycle.Bin\file")));
+
+        // /run/media/... en Fedora SÍ debe vigilarse
+        assert!(!is_system_or_cache_excluded(Path::new("/run/media/pepe/PENDRIVE")));
+        assert!(!is_system_or_cache_excluded(Path::new("/home/pepe/Descargas/factura.pdf")));
+    }
+
+    #[test]
+    fn selects_secondary_and_removable_volumes_automatically() {
+        let linux_mounts = vec![
+            (PathBuf::from("/"), "btrfs".to_string(), false),
+            (PathBuf::from("/proc"), "proc".to_string(), false),
+            (PathBuf::from("/snap/core"), "squashfs".to_string(), false),
+            (PathBuf::from("/mnt/datos"), "ext4".to_string(), false),
+            (PathBuf::from("/run/media/pepe/USB"), "vfat".to_string(), true),
+        ];
+        let chosen_linux = select_auto_watched_volumes(&linux_mounts, false);
+        assert!(chosen_linux.contains(&PathBuf::from("/mnt/datos")));
+        assert!(chosen_linux.contains(&PathBuf::from("/run/media/pepe/USB")));
+        assert!(!chosen_linux.contains(&PathBuf::from("/")));
+        assert!(!chosen_linux.contains(&PathBuf::from("/proc")));
+
+        let win_mounts = vec![
+            (PathBuf::from(r"C:\"), "NTFS".to_string(), false),
+            (PathBuf::from(r"D:\"), "NTFS".to_string(), false),
+            (PathBuf::from(r"E:\"), "exFAT".to_string(), true),
+        ];
+        let chosen_win = select_auto_watched_volumes(&win_mounts, true);
+        assert!(!chosen_win.contains(&PathBuf::from(r"C:\")));
+        assert!(chosen_win.contains(&PathBuf::from(r"D:\")));
+        assert!(chosen_win.contains(&PathBuf::from(r"E:\")));
     }
 }

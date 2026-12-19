@@ -8,6 +8,7 @@ import {
   Globe,
   MapPin,
   MessageCircle,
+  Phone,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -33,7 +34,7 @@ interface SupportModalProps {
   onOpenAccountTab: () => void;
 }
 
-/** Panel modal de soporte técnico presencial/remoto con exportación `.txt` y envío directo a cuenta DTV. */
+/** Panel modal de soporte técnico presencial/remoto con teléfono, WhatsApp, exportación `.txt` y envío a cuenta DTV. */
 export function SupportModal({
   open,
   onClose,
@@ -66,9 +67,12 @@ export function SupportModal({
 
   if (!open) return null;
 
+  const hwIssues = reportData.hardwareReport?.hasIssues
+    ? ` y avisos de hardware: ${reportData.hardwareReport.issuesList.join(", ")}`
+    : "";
   const whatsappText =
     `Hola equipo de ${BRANDING.company}, os escribo desde ${BRANDING.appName} (v${BRANDING.version}). ` +
-    `Mi equipo muestra "${reportData.security.headline}" y estado de disco "${reportData.metrics.smartSummaryText}". ¿Podéis echarle un vistazo?`;
+    `Mi equipo muestra "${reportData.security.headline}", discos "${reportData.metrics.smartSummaryText}"${hwIssues}. ¿Podéis revisarlo?`;
 
   const handleExportReport = async () => {
     setExportError(null);
@@ -113,7 +117,7 @@ export function SupportModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -128,12 +132,12 @@ export function SupportModal({
             <img
               src={logoUrl}
               alt={BRANDING.company}
-              className="h-12 w-12 shrink-0 rounded-xl border border-slate-200 bg-white object-contain p-0.5 shadow-xs dark:border-slate-700"
+              className="h-12 w-12 shrink-0 rounded-2xl border border-slate-200 bg-white object-contain p-0.5 shadow-xs dark:border-slate-700"
             />
             <div>
               <h2
                 id="support-modal-title"
-                className="text-lg font-bold text-slate-900 dark:text-white"
+                className="text-lg font-extrabold text-slate-900 dark:text-white"
               >
                 Soporte {BRANDING.company}
               </h2>
@@ -154,16 +158,40 @@ export function SupportModal({
         </div>
 
         <p className="mt-4 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-          ¿Notas el ordenador lento, ha aparecido un aviso en el disco o prefieres que un técnico
-          de confianza lo revise por ti? Estamos en Sevilla para ayudarte sin rodeos.
+          ¿Notas el equipo lento, ha aparecido un aviso de hardware o prefieres que un técnico
+          lo revise contigo? Te atendemos directamente en Sevilla sin compromiso.
         </p>
 
-        {/* Tarjeta de datos del taller */}
-        <div className="mt-4 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-800 dark:bg-slate-950/60">
-          <div className="flex items-start gap-2.5">
-            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+        {/* Tarjeta destacada de teléfono y taller */}
+        <div className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600/10 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400">
+                <Phone className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Teléfono directo
+                </p>
+                <p className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
+                  {BRANDING.phoneDisplay}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(BRANDING.phoneHref)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-blue-500"
+            >
+              <Phone className="h-3.5 w-3.5" />
+              Llamar ahora
+            </button>
+          </div>
+
+          <div className="flex items-start gap-2.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <div>
-              <p className="font-semibold text-slate-900 dark:text-slate-100">
+              <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
                 Taller en Sevilla
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-400">
@@ -174,13 +202,13 @@ export function SupportModal({
 
           <div className="flex items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-xs dark:border-slate-800">
             <span className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
-              <Globe className="h-4 w-4 text-emerald-500" />
+              <Globe className="h-4 w-4 text-blue-600 dark:text-blue-400" />
               {BRANDING.website}
             </span>
             <button
               type="button"
-              onClick={() => openExternalUrl(BRANDING.website)}
-              className="inline-flex items-center gap-1 font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
+              onClick={() => void openExternalUrl(BRANDING.website)}
+              className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline dark:text-blue-400"
             >
               Visitar web
               <ExternalLink className="h-3.5 w-3.5" />
@@ -188,28 +216,27 @@ export function SupportModal({
           </div>
         </div>
 
-        {/* Acciones principales */}
+        {/* Acciones directas */}
         <div className="mt-5 grid gap-2.5 sm:grid-cols-2">
           <button
             type="button"
-            onClick={() => openExternalUrl(buildWhatsAppUrl(whatsappText))}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500"
+            onClick={() => void openExternalUrl(BRANDING.phoneHref)}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-blue-500"
           >
-            <MessageCircle className="h-4 w-4" />
-            Hablar por WhatsApp
+            <Phone className="h-4 w-4" />
+            Llamar al {BRANDING.phoneDisplay}
           </button>
 
           <button
             type="button"
-            onClick={() => openExternalUrl(BRANDING.website)}
-            className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            onClick={() => void openExternalUrl(buildWhatsAppUrl(whatsappText))}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-emerald-500"
           >
-            <Globe className="h-4 w-4" />
-            Abrir web oficial
+            <MessageCircle className="h-4 w-4" />
+            WhatsApp directo
           </button>
         </div>
 
-        {/* Enviar informe a cuenta DTV Urquiza (si vinculada) */}
         {accountStatus?.linked ? (
           <button
             type="button"
@@ -224,7 +251,7 @@ export function SupportModal({
             )}
             {sendingCloud
               ? "Enviando a tu cuenta..."
-              : "Enviar informe técnico a mi cuenta DTV Urquiza"}
+              : "Enviar informe a mi cuenta dtvurquiza.com"}
           </button>
         ) : (
           <button
@@ -235,15 +262,15 @@ export function SupportModal({
             }}
             className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:bg-slate-800"
           >
-            <CloudUpload className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            Vincula tu cuenta en Ajustes para enviar informes directos a dtvurquiza.com
+            <CloudUpload className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            Vincula tu cuenta en Ajustes para enviar informes directos
           </button>
         )}
 
         <button
           type="button"
           disabled={exporting}
-          onClick={handleExportReport}
+          onClick={() => void handleExportReport()}
           className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm font-semibold text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
         >
           {exporting ? (
@@ -251,35 +278,34 @@ export function SupportModal({
           ) : (
             <FileText className="h-4 w-4" />
           )}
-          {exporting ? "Generando informe..." : "Exportar Informe para el Técnico (.txt)"}
+          {exporting ? "Generando informe..." : "Guardar Informe (.txt)"}
         </button>
 
         {cloudResult && (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{cloudResult}</span>
           </div>
         )}
 
         {cloudError && (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{cloudError}</span>
           </div>
         )}
 
         {exportedFile && (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
             <span className="break-all">
-              Informe guardado en <strong className="font-mono">{exportedFile}</strong>. Ya puedes
-              adjuntarlo por WhatsApp o traerlo al taller.
+              Informe guardado en <strong className="font-mono">{exportedFile}</strong>.
             </span>
           </div>
         )}
 
         {exportError && (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{exportError}</span>
           </div>

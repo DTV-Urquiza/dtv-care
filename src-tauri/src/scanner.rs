@@ -473,7 +473,10 @@ pub async fn start_scan_with_hooks(
         // Aplicamos exclusiones personalizadas del usuario.
         for raw_excl in &user_exclusions {
             let rule = raw_excl.trim();
-            if rule.is_empty() {
+            if rule.is_empty()
+                || rule.len() > 512
+                || rule.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+            {
                 continue;
             }
             if !rule.contains('/') && !rule.contains('\\') {
@@ -535,6 +538,7 @@ pub async fn start_scan_with_hooks(
         }
     }
 
+    cmd.arg("--");
     for target in &targets {
         cmd.arg(target);
     }
@@ -1144,6 +1148,7 @@ pub async fn run_eicar_verification(
         }
     }
     cmd.arg(format!("--database={}", db_dir.display()))
+        .arg("--")
         .arg(&test_file_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

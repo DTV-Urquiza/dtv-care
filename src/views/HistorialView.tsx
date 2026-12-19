@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   Clock,
+  Cpu,
   Download,
   FlaskConical,
   History,
@@ -10,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   UserCheck,
+  Wrench,
 } from "lucide-react";
 import { TrafficBadge } from "../components/TrafficBadge";
 import type { HistoryEntry, HistoryEntryType } from "../types";
@@ -18,36 +20,43 @@ interface HistorialViewProps {
   entries: HistoryEntry[];
 }
 
-type FilterOption = "all" | "scan" | "realtime" | "cleanup" | "update";
+type FilterOption = "all" | "scan" | "realtime" | "hardware" | "maintenance" | "update";
 
 const FILTER_LABELS: { id: FilterOption; label: string }[] = [
   { id: "all", label: "Todos" },
-  { id: "scan", label: "Escaneos" },
+  { id: "scan", label: "Análisis" },
   { id: "realtime", label: "Escudo Real" },
-  { id: "cleanup", label: "Limpiezas" },
+  { id: "hardware", label: "Hardware y Drivers" },
+  { id: "maintenance", label: "Mantenimiento" },
   { id: "update", label: "Actualizaciones" },
 ];
 
 function EntryIcon({ type }: { type: HistoryEntryType }) {
   switch (type) {
     case "scan":
-      return <ScanSearch className="h-4 w-4 text-emerald-500" />;
+      return <ScanSearch className="h-4 w-4 text-blue-600 dark:text-blue-400" />;
     case "realtime":
       return <ShieldAlert className="h-4 w-4 text-amber-500" />;
     case "cleanup":
       return <Trash2 className="h-4 w-4 text-amber-500" />;
     case "update":
-      return <Download className="h-4 w-4 text-emerald-500" />;
+      return <Download className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />;
     case "eicar":
-      return <FlaskConical className="h-4 w-4 text-emerald-500" />;
+      return <FlaskConical className="h-4 w-4 text-blue-600 dark:text-blue-400" />;
     case "one-click":
-      return <Sparkles className="h-4 w-4 text-emerald-500" />;
+      return <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" />;
     case "account":
-      return <UserCheck className="h-4 w-4 text-emerald-500" />;
+      return <UserCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />;
+    case "maintenance":
+      return <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />;
+    case "hardware":
+      return <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400" />;
+    case "drivers":
+      return <Wrench className="h-4 w-4 text-amber-500" />;
   }
 }
 
-/** Vista de Historial con registro cronológico y filtros de escaneos, escudo y limpiezas. */
+/** Vista de Historial con registro cronológico y filtros ampliados (hardware, drivers, mantenimiento). */
 export function HistorialView({ entries }: HistorialViewProps) {
   const [filter, setFilter] = useState<FilterOption>("all");
   const [searchTerm, setSearchTerm] = useState("");
@@ -59,7 +68,11 @@ export function HistorialView({ entries }: HistorialViewProps) {
         ? true
         : filter === "scan"
           ? entry.type === "scan" || entry.type === "one-click" || entry.type === "eicar"
-          : entry.type === filter;
+          : filter === "hardware"
+            ? entry.type === "hardware" || entry.type === "drivers"
+            : filter === "maintenance"
+              ? entry.type === "maintenance" || entry.type === "cleanup"
+              : entry.type === filter;
 
     const matchesText =
       normalizedSearch.length === 0 ||
@@ -71,18 +84,17 @@ export function HistorialView({ entries }: HistorialViewProps) {
   });
 
   return (
-    <div className="space-y-5">
-      {/* Barra de filtros y buscador */}
-      <section className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900/80">
+    <div className="space-y-4">
+      <section className="dtv-card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap gap-1.5">
           {FILTER_LABELS.map((opt) => (
             <button
               key={opt.id}
               type="button"
               onClick={() => setFilter(opt.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
                 filter === opt.id
-                  ? "bg-emerald-600 text-white shadow-xs"
+                  ? "bg-blue-600 text-white shadow-xs"
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               }`}
             >
@@ -97,36 +109,35 @@ export function HistorialView({ entries }: HistorialViewProps) {
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Buscar en el historial..."
-            className="w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            placeholder="Buscar evento..."
+            className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           />
         </div>
       </section>
 
-      {/* Lista de registros */}
       {entries.length === 0 ? (
-        <section className="rounded-2xl border border-slate-200 bg-white px-6 py-12 text-center shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <section className="dtv-card px-6 py-12 text-center">
           <History className="mx-auto h-7 w-7 text-slate-400" />
-          <p className="mt-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
-            Todavía no hay registros en el historial
+          <p className="mt-2 text-sm font-bold text-slate-800 dark:text-slate-200">
+            Todavía no hay actividad registrada
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Los análisis antivirus, detecciones del Escudo en Tiempo Real y limpiezas aparecerán aquí automáticamente.
+            Las revisiones, bloqueos en tiempo real, chequeos de hardware y mantenimientos semanales aparecerán aquí.
           </p>
         </section>
       ) : filteredEntries.length === 0 ? (
-        <section className="rounded-2xl border border-slate-200 bg-white px-6 py-10 text-center shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
+        <section className="dtv-card px-6 py-10 text-center">
           <History className="mx-auto h-7 w-7 text-slate-400" />
           <p className="mt-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
-            No hay registros que coincidan con tu filtro
+            No hay registros que coincidan con el filtro
           </p>
         </section>
       ) : (
-        <section className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/80">
+        <section className="dtv-card divide-y divide-slate-200 overflow-hidden dark:divide-slate-800">
           {filteredEntries.map((entry) => (
             <div
               key={entry.id}
-              className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
+              className="flex flex-col gap-3 px-5 py-4 transition hover:bg-slate-50/70 dark:hover:bg-slate-800/40 sm:flex-row sm:items-center sm:justify-between"
             >
               <div className="flex items-start gap-3">
                 <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800">

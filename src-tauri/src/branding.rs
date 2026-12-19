@@ -5,13 +5,15 @@ use serde::Serialize;
 
 pub const APP_NAME: &str = "DTV Care";
 pub const APP_SUBTITLE: &str = "Antivirus y Mantenimiento Inteligente";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.1.0";
 pub const APP_IDENTIFIER: &str = "com.dtvurquiza.dtvcare";
 pub const COMPANY_NAME: &str = "DTV Urquiza S.L.";
 pub const AUTHOR: &str = "José Guerrero — DTV Urquiza S.L.";
 pub const SPECIALTY: &str = "Servicio Técnico de Informática y Electrónica";
 pub const ADDRESS: &str = "Calle Urquiza, 3, Local 1, 41003, Sevilla";
 pub const WEBSITE_URL: &str = "https://dtvurquiza.com";
+pub const PHONE_DISPLAY: &str = "657 914 376";
+pub const PHONE_HREF: &str = "tel:+34657914376";
 pub const WHATSAPP_URL: &str = "https://wa.me/34657914376";
 pub const REPOSITORY_URL: &str = "https://github.com/DTV-Urquiza/dtv-care";
 pub const LICENSE: &str = "GNU GPLv3";
@@ -81,15 +83,35 @@ pub fn effective_google_client_secret() -> Option<String> {
         .map(str::to_string)
 }
 
+/// Valida que la URL base de la API web use HTTPS (solo permite loopback HTTP en compilaciones debug).
+pub fn is_allowed_api_base_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") && !trimmed.contains('@') && trimmed.len() > 8 {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    {
+        if trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resuelve la URL base de la API web (permite override en pruebas locales mediante `DTV_API_BASE_URL`).
 pub fn effective_dtv_api_base_url() -> String {
     if let Ok(val) = std::env::var("DTV_API_BASE_URL") {
         let trimmed = val.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && is_allowed_api_base_url(trimmed) {
             return trimmed.to_string();
         }
     }
-    DTV_API_BASE_URL.trim_end_matches('/').to_string()
+    let compiled = DTV_API_BASE_URL.trim_end_matches('/');
+    if is_allowed_api_base_url(compiled) {
+        compiled.to_string()
+    } else {
+        "https://dtvurquiza.com".to_string()
+    }
 }
 
 /// Estructura serializable con la identidad corporativa de la aplicación.
@@ -105,6 +127,8 @@ pub struct BrandingInfo {
     pub specialty: &'static str,
     pub address: &'static str,
     pub website: &'static str,
+    pub phone_display: &'static str,
+    pub phone_href: &'static str,
     pub whatsapp: &'static str,
     pub repository: &'static str,
     pub license: &'static str,
@@ -125,6 +149,8 @@ pub fn get_branding() -> BrandingInfo {
         specialty: SPECIALTY,
         address: ADDRESS,
         website: WEBSITE_URL,
+        phone_display: PHONE_DISPLAY,
+        phone_href: PHONE_HREF,
         whatsapp: WHATSAPP_URL,
         repository: REPOSITORY_URL,
         license: LICENSE,

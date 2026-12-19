@@ -27,7 +27,13 @@ $cfg = require $cfgPath;
 
 $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
 $allowed = is_array($cfg['allowed_origins'] ?? null) ? $cfg['allowed_origins'] : [];
-if ($origin !== '' && in_array($origin, $allowed, true)) {
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
+if ($origin !== '') {
+    if (!in_array($origin, $allowed, true)) {
+        report_json_response(403, ['ok' => false, 'message' => 'Origen CORS no autorizado.']);
+    }
     header("Access-Control-Allow-Origin: {$origin}");
     header('Vary: Origin');
 }
@@ -74,7 +80,7 @@ try {
 }
 
 $devStmt = $pdo->prepare(
-    'SELECT id, user_id, device_name FROM dtv_linked_devices WHERE token_hash = :h AND revoked_at IS NULL LIMIT 1'
+    'SELECT id, user_id, device_uuid, device_name FROM dtv_linked_devices WHERE token_hash = :h AND revoked_at IS NULL LIMIT 1'
 );
 $devStmt->execute([':h' => $tokenHash]);
 $device = $devStmt->fetch();
@@ -137,9 +143,14 @@ if ($recentCount >= $maxPerHour) {
     ]);
 }
 
+$providedDeviceUuid = trim((string) ($data['deviceUuid'] ?? ''));
+if ($providedDeviceUuid !== '' && !hash_equals((string) $device['device_uuid'], $providedDeviceUuid)) {
+    report_json_response(403, ['ok' => false, 'message' => 'El identificador de equipo no coincide con el token de sesión.']);
+}
+
 $reportUid = 'rep_' . bin2hex(random_bytes(12));
 $deviceName = trim((string) ($data['deviceName'] ?? $device['device_name']));
-$appVersion = trim((string) ($data['appVersion'] ?? '2.0.0'));
+$appVersion = trim((string) ($data['appVersion'] ?? '2.1.0'));
 $score = max(0, min(100, (int) ($data['protectionScore'] ?? 0)));
 $smartLevel = in_array((string) ($data['smartLevel'] ?? ''), ['emerald', 'amber', 'rose'], true)
     ? (string) $data['smartLevel']

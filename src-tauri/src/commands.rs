@@ -1,4 +1,4 @@
-//! Comandos IPC de Tauri v2 expuestos al frontend React de DTV Care v2.0.0.
+//! Comandos IPC de Tauri v2 expuestos al frontend React de DTV Care v2.1.0.
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,6 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::{self, AccountStatus, AuthFlowState, SendReportResult};
 use crate::branding::{self, BrandingInfo};
+use crate::driver_updater::{
+    self, DriverInstallResult, DriverUpdaterState, DriverUpdatesReport,
+};
+use crate::hardware_check::{self, HardwareCheckReport, HardwareCheckState};
 use crate::health::{
     self, HealthState, SecurityAuditReport, SmartHealthStatus, SmartReport, SystemMetrics,
 };
@@ -28,7 +32,7 @@ use crate::scanner::{self, EicarTestResult, ScanMode, ScanOutcome, ScannerState}
 use crate::startup_manager::{self, StartupListReport};
 use crate::storage::{self, AppSettings, HistoryEntry, QuarantineItem};
 use crate::updater::{
-    self, AppReleaseInfo, DepInstallState, DependenciesReport, FreshclamState,
+    self, AppReleaseInfo, AppUpdateState, DepInstallState, DependenciesReport, FreshclamState,
     InstallDependenciesResult,
 };
 use crate::usb_monitor::UsbMonitorState;
@@ -97,7 +101,7 @@ pub struct OneClickProgressEvent {
     pub total_steps: u8,
 }
 
-/// Resultado unificado al finalizar la Revisión Completa en 1 Clic.
+/// Resultado unificado al finalizar la Revisión Inteligente en 1 Clic (4 fases).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OneClickCheckResult {
@@ -107,6 +111,12 @@ pub struct OneClickCheckResult {
     pub metrics: SystemMetrics,
     pub smart_report: SmartReport,
     pub cleanup_report: CleanupAnalysisReport,
+    pub hardware_report: HardwareCheckReport,
+    pub driver_summary: String,
+    pub driver_safe_count: usize,
+    pub driver_critical_count: usize,
+    pub network_report: NetworkDiagReport,
+    pub audit_report: SecurityAuditReport,
     pub scan_skipped_reason: Option<String>,
     pub scanned_files: u64,
     pub threats_found: u32,
@@ -150,9 +160,10 @@ pub fn get_branding() -> BrandingInfo {
     branding::get_branding()
 }
 
-/// Cierra la aplicación limpiamente (usado por el botón «Salir» del acuerdo de licencia).
+/// Cierra la aplicación limpiamente (aplicando antes actualización verificada pendiente en Windows).
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
+    updater::trigger_pending_update_on_exit(&app);
     app.exit(0);
 }
 
@@ -448,6 +459,84 @@ pub async fn check_app_release(app: AppHandle) -> Result<AppReleaseInfo, String>
     updater::check_app_release(&app).await
 }
 
+/// Devuelve el estado en caché de la última comprobación/descarga SHA-256 de actualización.
+#[tauri::command]
+pub fn get_app_update_status(app_update_state: State<'_, AppUpdateState>) -> Option<AppReleaseInfo> {
+    app_update_state.snapshot()
+}
+
+/// Descarga el instalador oficial y verifica su SHA-256 byte a byte antes de habilitar la instalación.
+#[tauri::command]
+pub async fn download_and_verify_app_update(
+    app: AppHandle,
+    app_update_state: State<'_, AppUpdateState>,
+) -> Result<AppReleaseInfo, String> {
+    updater::download_and_verify_app_update(&app, &app_update_state).await
+}
+
+/// Aplica una actualización ya verificada por SHA-256 (re-verificando antes de ejecutar).
+#[tauri::command]
+pub async fn apply_verified_update(
+    app: AppHandle,
+    app_update_state: State<'_, AppUpdateState>,
+    relaunch: bool,
+) -> Result<String, String> {
+    updater::apply_verified_update(&app, &app_update_state, relaunch).await
+}
+
+/// Consulta controladores oficiales (Windows Update WHQL / Linux LVFS + repos) sin elevación.
+#[tauri::command]
+pub async fn check_driver_updates(
+    app: AppHandle,
+    driver_state: State<'_, DriverUpdaterState>,
+) -> Result<DriverUpdatesReport, String> {
+    driver_updater::check_driver_updates(&app, &driver_state).await
+}
+
+/// Instala controladores seguros con doble barrera anti-BSOD y Punto de Restauración obligatorio en Windows.
+#[tauri::command]
+pub async fn install_safe_drivers(
+    app: AppHandle,
+    driver_state: State<'_, DriverUpdaterState>,
+    driver_ids: Vec<String>,
+    include_critical_tech_mode: bool,
+) -> Result<DriverInstallResult, String> {
+    driver_updater::install_safe_drivers(&app, &driver_state, driver_ids, include_critical_tech_mode)
+        .await
+}
+
+/// Abre Restaurar Sistema de Windows (`rstrui.exe`) para deshacer cambios de drivers.
+#[tauri::command]
+pub fn open_system_restore() -> Result<String, String> {
+    driver_updater::open_system_restore()
+}
+
+/// Ejecuta el chequeo completo de los 7 bloques de hardware y almacena el resultado.
+#[tauri::command]
+pub async fn run_hardware_check(
+    app: AppHandle,
+    health_state: State<'_, HealthState>,
+    hardware_state: State<'_, HardwareCheckState>,
+    allow_smart_elevation: bool,
+) -> Result<HardwareCheckReport, String> {
+    hardware_check::run_hardware_check(&app, &health_state, &hardware_state, allow_smart_elevation)
+        .await
+}
+
+/// Devuelve el último informe de hardware en caché sin re-ejecutar sondas.
+#[tauri::command]
+pub fn get_cached_hardware_report(
+    hardware_state: State<'_, HardwareCheckState>,
+) -> Option<HardwareCheckReport> {
+    hardware_state.cached()
+}
+
+/// Ejecuta el mantenimiento automático semanal ahora mismo (actualización segura + limpieza temporal).
+#[tauri::command]
+pub async fn run_weekly_maintenance_now(app: AppHandle) -> Result<Option<String>, String> {
+    optimizer::run_weekly_auto_maintenance(&app, true).await
+}
+
 /// Inicia un análisis antivirus (`quick`, `full` o `custom`) con streaming por eventos Tauri v2.
 #[tauri::command]
 pub async fn start_scan(
@@ -592,12 +681,16 @@ fn emit_one_click(app: &AppHandle, event: OneClickProgressEvent) {
     let _ = app.emit(EVENT_ONE_CLICK_PROGRESS, event);
 }
 
-/// Encadena análisis rápido + chequeo S.M.A.R.T. + cálculo de temporales limpiables en un clic.
+/// Encadena las 4 fases de la Revisión Inteligente en 1 Clic:
+/// 1. Virus y amenazas -> 2. Basura y velocidad -> 3. Hardware y drivers -> 4. Red y seguridad.
 #[tauri::command]
 pub async fn run_one_click_check(
     app: AppHandle,
     scanner_state: State<'_, ScannerState>,
     health_state: State<'_, HealthState>,
+    hardware_state: State<'_, HardwareCheckState>,
+    driver_state: State<'_, DriverUpdaterState>,
+    realtime_shield: State<'_, RealtimeShieldState>,
     one_click_state: State<'_, OneClickState>,
 ) -> Result<OneClickCheckResult, String> {
     if one_click_state
@@ -605,7 +698,7 @@ pub async fn run_one_click_check(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("Ya hay una Revisión Completa en curso.".to_string());
+        return Err("Ya hay una Revisión Inteligente en curso.".to_string());
     }
     let _guard = OneClickGuard(Arc::clone(&one_click_state.running));
     let started = Instant::now();
@@ -615,10 +708,10 @@ pub async fn run_one_click_check(
         OneClickProgressEvent {
             running: true,
             progress: 5,
-            current_step: "Paso 1/3 · Iniciando análisis rápido de amenazas (clamscan)..."
+            current_step: "Fase 1/4 · Virus y amenazas (análisis rápido antivirus)..."
                 .to_string(),
             step_index: 1,
-            total_steps: 3,
+            total_steps: 4,
         },
     );
 
@@ -651,15 +744,15 @@ pub async fn run_one_click_check(
                         }
                         maybe_pct = prog_rx.recv(), if prog_open => {
                             if let Some(pct) = maybe_pct {
-                                let mapped = 6 + ((pct as u16 * 52) / 100) as u8;
+                                let mapped = 6 + ((pct as u16 * 32) / 100) as u8;
                                 emit_one_click(
                                     &app,
                                     OneClickProgressEvent {
                                         running: true,
-                                        progress: mapped.min(58),
-                                        current_step: format!("Paso 1/3 · Analizando archivos clave ({pct} %)..."),
+                                        progress: mapped.min(38),
+                                        current_step: format!("Fase 1/4 · Virus y amenazas ({pct} %)..."),
                                         step_index: 1,
-                                        total_steps: 3,
+                                        total_steps: 4,
                                     },
                                 );
                             } else {
@@ -680,10 +773,10 @@ pub async fn run_one_click_check(
                                 progress: 0,
                                 current_step: "Revisión cancelada manualmente.".to_string(),
                                 step_index: 1,
-                                total_steps: 3,
+                                total_steps: 4,
                             },
                         );
-                        return Err("La Revisión Completa fue cancelada por el usuario.".to_string());
+                        return Err("La Revisión Inteligente fue cancelada por el usuario.".to_string());
                     }
                     if let Some(err) = out.error {
                         scan_skipped_reason = Some(err);
@@ -696,18 +789,6 @@ pub async fn run_one_click_check(
         }
         Ok::<(u64, u32, Option<String>), String>((scanned_files, threats_found, scan_skipped_reason))
     };
-
-    emit_one_click(
-        &app,
-        OneClickProgressEvent {
-            running: true,
-            progress: 30,
-            current_step: "Analizando amenazas · calculando temporales y salud de discos en paralelo..."
-                .to_string(),
-            step_index: 2,
-            total_steps: 3,
-        },
-    );
 
     let side_fut = async {
         let smart_fut = async {
@@ -729,24 +810,83 @@ pub async fn run_one_click_check(
     let metrics = metrics_res?;
     let cleanup_report = cleanup_res?;
 
+    emit_one_click(
+        &app,
+        OneClickProgressEvent {
+            running: true,
+            progress: 55,
+            current_step: format!(
+                "Fase 2/4 · Basura y velocidad ({:.1} MB recuperables detectados)...",
+                cleanup_report.total_size_mb
+            ),
+            step_index: 2,
+            total_steps: 4,
+        },
+    );
+
+    emit_one_click(
+        &app,
+        OneClickProgressEvent {
+            running: true,
+            progress: 72,
+            current_step: "Fase 3/4 · Comprobando hardware (7 bloques) y drivers oficiales..."
+                .to_string(),
+            step_index: 3,
+            total_steps: 4,
+        },
+    );
+
+    let (hw_res, drv_res) = tokio::join!(
+        hardware_check::run_hardware_check(&app, &health_state, &hardware_state, false),
+        driver_updater::check_driver_updates(&app, &driver_state)
+    );
+    let hardware_report = hw_res?;
+    let (driver_summary, driver_safe_count, driver_critical_count) = match drv_res {
+        Ok(d) => (d.summary, d.safe_drivers.len(), d.critical_drivers.len()),
+        Err(err) => (
+            format!("Drivers no consultados ({err})"),
+            0,
+            0,
+        ),
+    };
+
+    emit_one_click(
+        &app,
+        OneClickProgressEvent {
+            running: true,
+            progress: 88,
+            current_step: "Fase 4/4 · Verificando red, cortafuegos y puntuación de seguridad..."
+                .to_string(),
+            step_index: 4,
+            total_steps: 4,
+        },
+    );
+
+    let rt_enabled = realtime_shield.status().enabled;
+    let (network_report, audit_res) = tokio::join!(
+        network_diag::run_network_diagnostics(),
+        health::collect_security_audit(&app, rt_enabled, None, None, None)
+    );
+    let audit_report = audit_res?;
+
     let completed_at = storage::format_timestamp_es();
     let duration_label = storage::format_duration_es(started.elapsed().as_secs());
 
-    let mut level = if threats_found > 0
+    let level = if threats_found > 0
         || smart_report.overall_health == SmartHealthStatus::Critical
+        || hardware_report.overall_level == "rose"
     {
         "rose"
     } else if smart_report.overall_health == SmartHealthStatus::Warning
+        || hardware_report.overall_level == "amber"
         || scan_skipped_reason.is_some()
+        || audit_report.level != "emerald"
+        || network_report.level != "emerald"
     {
         "amber"
     } else {
         "emerald"
     };
-
-    if threats_found > 0 && smart_report.overall_health != SmartHealthStatus::Critical {
-        level = "amber";
-    }
 
     let scan_part = if let Some(skip) = &scan_skipped_reason {
         format!("Antivirus omitido ({skip})")
@@ -756,9 +896,15 @@ pub async fn run_one_click_check(
         format!("{scanned_files} archivos limpios")
     };
 
+    let hw_part = if hardware_report.has_issues {
+        format!("Hardware con avisos ({})", hardware_report.issues_list.join(", "))
+    } else {
+        "Hardware correcto".to_string()
+    };
+
     let summary = format!(
-        "{scan_part} · Discos: {} · Recuperable: {:.1} MB",
-        smart_report.summary_text, cleanup_report.total_size_mb
+        "{scan_part} · {hw_part} · Recuperable: {:.1} MB · Seguridad: {}/100",
+        cleanup_report.total_size_mb, audit_report.score
     );
 
     let _ = storage::append_history(
@@ -767,7 +913,7 @@ pub async fn run_one_click_check(
             id: storage::new_uid("h-1click"),
             date: completed_at.clone(),
             entry_type: "one-click".to_string(),
-            title: "Revisión Completa en 1 Clic".to_string(),
+            title: "Revisión Inteligente en 1 Clic".to_string(),
             summary: summary.clone(),
             result: level.to_string(),
             duration_label,
@@ -780,8 +926,8 @@ pub async fn run_one_click_check(
             running: false,
             progress: 100,
             current_step: "Revisión completada".to_string(),
-            step_index: 3,
-            total_steps: 3,
+            step_index: 4,
+            total_steps: 4,
         },
     );
 
@@ -792,6 +938,12 @@ pub async fn run_one_click_check(
         metrics,
         smart_report,
         cleanup_report,
+        hardware_report,
+        driver_summary,
+        driver_safe_count,
+        driver_critical_count,
+        network_report,
+        audit_report,
         scan_skipped_reason,
         scanned_files,
         threats_found,
@@ -802,6 +954,8 @@ async fn compose_full_technician_report(
     app: &AppHandle,
     health_state: &HealthState,
     realtime_shield: &RealtimeShieldState,
+    hardware_state: &HardwareCheckState,
+    driver_state: &DriverUpdaterState,
 ) -> Result<(String, SecurityAuditReport, SmartReport, NetworkDiagReport, usize), String> {
     let smart = match health_state.cached_smart_report() {
         Some(cached) => cached,
@@ -812,6 +966,8 @@ async fn compose_full_technician_report(
     let history_items = storage::load_history(app)?;
     let rt_status = realtime_shield.status();
     let account = auth::get_account_status(app).ok();
+    let cached_hw = hardware_state.cached();
+    let cached_drv = driver_state.cached();
 
     let (metrics_res, deps_res, network, startup_res) = tokio::join!(
         health::collect_system_metrics(health_state),
@@ -844,6 +1000,8 @@ async fn compose_full_technician_report(
         Some(&network),
         startup.as_ref(),
         account.as_ref(),
+        cached_hw.as_ref(),
+        cached_drv.as_ref(),
     );
 
     Ok((
@@ -861,9 +1019,17 @@ pub async fn export_technician_report(
     app: AppHandle,
     health_state: State<'_, HealthState>,
     realtime_shield: State<'_, RealtimeShieldState>,
+    hardware_state: State<'_, HardwareCheckState>,
+    driver_state: State<'_, DriverUpdaterState>,
 ) -> Result<ExportReportResult, String> {
-    let (report_content, _, _, _, _) =
-        compose_full_technician_report(&app, &health_state, &realtime_shield).await?;
+    let (report_content, _, _, _, _) = compose_full_technician_report(
+        &app,
+        &health_state,
+        &realtime_shield,
+        &hardware_state,
+        &driver_state,
+    )
+    .await?;
 
     let default_name = format!(
         "dtv-care-informe-tecnico-{}.txt",
@@ -950,9 +1116,17 @@ pub async fn send_report_to_dtv_account(
     app: AppHandle,
     health_state: State<'_, HealthState>,
     realtime_shield: State<'_, RealtimeShieldState>,
+    hardware_state: State<'_, HardwareCheckState>,
+    driver_state: State<'_, DriverUpdaterState>,
 ) -> Result<SendReportResult, String> {
-    let (report_text, audit, smart, network, quarantine_count) =
-        compose_full_technician_report(&app, &health_state, &realtime_shield).await?;
+    let (report_text, audit, smart, network, quarantine_count) = compose_full_technician_report(
+        &app,
+        &health_state,
+        &realtime_shield,
+        &hardware_state,
+        &driver_state,
+    )
+    .await?;
     auth::send_technical_report(
         &app,
         &report_text,

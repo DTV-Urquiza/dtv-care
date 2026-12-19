@@ -10,6 +10,7 @@ use chrono::Local;
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 
+use crate::security;
 use crate::storage::{self, QuarantineItem};
 
 const QUARANTINE_DIR_NAME: &str = "quarantine";
@@ -51,15 +52,10 @@ fn sanitize_stem(name: &str) -> String {
     }
 }
 
-/// Devuelve el directorio `app_data_dir/quarantine` y lo crea si no existe.
+/// Devuelve el directorio `app_data_dir/quarantine` y lo crea con permisos privados (`0o700` en Unix).
 pub fn quarantine_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = storage::app_data_dir(app)?.join(QUARANTINE_DIR_NAME);
-    fs::create_dir_all(&dir).map_err(|e| {
-        format!(
-            "No se pudo crear el directorio de cuarentena ({}): {e}",
-            dir.display()
-        )
-    })?;
+    security::enforce_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -250,12 +246,7 @@ pub fn quarantine_file(
     source_path: &Path,
     threat_name: &str,
 ) -> Result<QuarantineItem, String> {
-    if !source_path.is_file() {
-        return Err(format!(
-            "El archivo a aislar no existe o no es un fichero regular: '{}'",
-            source_path.display()
-        ));
-    }
+    let _meta = security::assert_regular_non_symlink(source_path)?;
 
     let q_dir = quarantine_dir(app)?;
     let (sha256, size_bytes) = compute_sha256_and_size(source_path)?;
@@ -307,7 +298,7 @@ pub fn list_quarantine_items(app: &AppHandle) -> Result<Vec<QuarantineItem>, Str
     storage::load_quarantine(app)
 }
 
-/// Restaura un archivo desde cuarentena a su ruta original tras verificar su integridad SHA-256.
+/// Restaura un archivo desde cuarentena a su ruta original tras verificar seguridad e integridad SHA-256.
 pub fn restore_quarantine_item(app: &AppHandle, id: &str) -> Result<QuarantineItem, String> {
     let items = storage::load_quarantine(app)?;
     let item = items
@@ -316,24 +307,14 @@ pub fn restore_quarantine_item(app: &AppHandle, id: &str) -> Result<QuarantineIt
         .ok_or_else(|| format!("No se encontró el elemento '{id}' en cuarentena."))?;
 
     let q_dir = quarantine_dir(app)?;
-    let safe_name = Path::new(&item.quarantine_file)
-        .file_name()
-        .ok_or_else(|| "Nombre de archivo .dtvq inválido en cuarentena.".to_string())?;
-    let dtvq_path = q_dir.join(safe_name);
-    if !dtvq_path.is_file() {
-        return Err(format!(
-            "No existe el archivo aislado '{}' en disco.",
-            dtvq_path.display()
-        ));
+    if !security::is_valid_safe_filename(&item.quarantine_file) {
+        return Err("Nombre de archivo .dtvq inválido o inseguro en cuarentena.".to_string());
     }
+    let dtvq_path = q_dir.join(&item.quarantine_file);
+    let _ = security::assert_regular_non_symlink(&dtvq_path)?;
 
     let original_path = PathBuf::from(&item.original_path);
-    if original_path.exists() {
-        return Err(format!(
-            "Ya existe un archivo en la ruta original '{}'. Muévelo o elimínalo antes de restaurar.",
-            original_path.display()
-        ));
-    }
+    security::validate_restore_destination(&original_path)?;
 
     if let Some(parent) = original_path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -348,7 +329,10 @@ pub fn restore_quarantine_item(app: &AppHandle, id: &str) -> Result<QuarantineIt
     let tmp_restore = q_dir.join(format!(".restore_{}_{seq}", std::process::id()));
     let restored_sha256 = deobfuscate_from_dtvq(&dtvq_path, &tmp_restore)?;
 
-    if !restored_sha256.eq_ignore_ascii_case(&item.sha256) {
+    if !security::constant_time_eq(
+        restored_sha256.to_ascii_lowercase().as_bytes(),
+        item.sha256.to_ascii_lowercase().as_bytes(),
+    ) {
         let _ = fs::remove_file(&tmp_restore);
         return Err("La verificación SHA-256 falló al desofuscar el archivo en cuarentena.".to_string());
     }
@@ -370,9 +354,10 @@ pub fn delete_quarantine_item(app: &AppHandle, id: &str) -> Result<QuarantineIte
         .ok_or_else(|| format!("No se encontró el elemento '{id}' en cuarentena."))?;
 
     let q_dir = quarantine_dir(app)?;
-    if let Some(safe_name) = Path::new(&removed.quarantine_file).file_name() {
-        let dtvq_path = q_dir.join(safe_name);
-        if dtvq_path.exists() {
+    if security::is_valid_safe_filename(&removed.quarantine_file) {
+        let dtvq_path = q_dir.join(&removed.quarantine_file);
+        if fs::symlink_metadata(&dtvq_path).is_ok() {
+            let _ = security::assert_regular_non_symlink(&dtvq_path)?;
             fs::remove_file(&dtvq_path).map_err(|e| {
                 format!(
                     "No se pudo eliminar el archivo de cuarentena '{}': {e}",
