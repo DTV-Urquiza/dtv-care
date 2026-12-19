@@ -288,6 +288,7 @@ fn entry_matches_filter(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn resolve_home_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .home_dir()
@@ -403,6 +404,7 @@ fn push_unique_target(
 fn build_cleanup_targets(app: &AppHandle, category_id: &str) -> Vec<CleanupTarget> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    #[cfg(not(target_os = "windows"))]
     let home_dir = resolve_home_dir(app);
 
     match category_id {

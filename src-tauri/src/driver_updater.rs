@@ -657,6 +657,14 @@ try {
         )
     };
 
+    let raw_log = format!(
+        "[windows_update] exit={:?}, seguros={}, críticos={}, incidencias={}",
+        out.status.code(),
+        safe_drivers.len(),
+        critical_drivers.len(),
+        device_issues.len()
+    );
+
     Ok(DriverUpdatesReport {
         platform: "windows".to_string(),
         safe_drivers,
@@ -667,13 +675,7 @@ try {
         official_source_label: "Windows Update WHQL oficial (firmado por Microsoft)".to_string(),
         summary,
         checked_at: storage::format_timestamp_es(),
-        raw_logs: vec![format!(
-            "[windows_update] exit={:?}, seguros={}, críticos={}, incidencias={}",
-            out.status.code(),
-            safe_drivers.len(),
-            critical_drivers.len(),
-            device_issues.len()
-        )],
+        raw_logs: vec![raw_log],
     })
 }
 
